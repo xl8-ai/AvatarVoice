@@ -22,6 +22,8 @@ SOCKETS = {k: os.environ.get(f"AF_TINYGRAD_{k.upper()}_SOCK", f"/tmp/avatarvoice
            for k, v in (("avatar", "avatar"), ("face", "avatar"), ("feats", "avatar"),
                         ("stt", "speech"), ("turn", "speech"), ("tts", "speech"))}
 SVC: dict[str, Client] = {}
+DEVICE = ""   # the avatar service's tinygrad device (METAL, NV, AMD, ...), set by connect()
+_PRETTY = {"METAL": "Metal", "NV": "NVIDIA", "CUDA": "NVIDIA CUDA", "AMD": "AMD", "CPU": "CPU", "CL": "OpenCL", "WEBGPU": "WebGPU"}
 
 
 class _PortraitCrop:
@@ -40,6 +42,8 @@ def connect():
         log.info(f"tinygrad: connecting to the {k} service at {sock} (waits for its warm-up)")
         SVC[k] = Client(sock)
         log.info(f"tinygrad: {k} service up on {SVC[k].call('ping')}")
+    global DEVICE
+    DEVICE = SVC["avatar"].call("ping")
     agent = types.SimpleNamespace(data_processor=_PortraitCrop(), G=None)
     return agent, TinyParakeetSTT(SVC["stt"]), TinyPhononTTS(SVC["tts"])
 
@@ -54,6 +58,12 @@ def make_vad(**kwargs):
     from tinygrad_backend.vad import TinyVADWorker
     kwargs.pop("smart_turn_onnx_path", None)
     return TinyVADWorker(turn_service=SVC["turn"], **kwargs)
+
+
+def device_label() -> str:
+    """The GPU the models run on, for the page header: "Metal", "NVIDIA", "AMD", ..."""
+    base = DEVICE.split(":")[0]
+    return _PRETTY.get(base, base)
 
 
 def memory_stats() -> dict:

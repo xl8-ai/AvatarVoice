@@ -790,10 +790,21 @@ async def avatar_ref(request):
     return web.FileResponse(path)
 
 
+def backend_label() -> str:
+    """What the models run on, for the page header."""
+    if BACKEND == "mlx":
+        return "MLX + PyTorch MPS"   # flow transformer on MLX; motion encoder/decoder + wav2vec2 on torch MPS
+    if BACKEND == "tinygrad":
+        from tinygrad_backend.app import device_label
+        return f"tinygrad · {device_label()}"
+    return "PyTorch CUDA"
+
+
 async def list_avatars(request):
     """Return the catalog so the client can render thumbnails."""
     return web.json_response({"avatars": AVATAR_CATALOG,
-                              "current": CURRENT_AVATAR["id"]})
+                              "current": CURRENT_AVATAR["id"],
+                              "backend": backend_label()})
 
 
 async def thumb(request):
