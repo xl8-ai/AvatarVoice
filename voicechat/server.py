@@ -62,6 +62,8 @@ from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
 # MLX flow transformer + torch-MPS decoder, Parakeet STT, mlx_lm.server LLM).
+# "tinygrad" (every model on tinygrad, in separate service processes) is opt-in only:
+# it's never a default, and is started by `python -m tinygrad_backend.launch`.
 BACKEND = os.environ.get("AF_BACKEND", "mlx" if sys.platform == "darwin" else "torch")
 
 # Log to logs/server.log, truncated fresh on every server start. We set up
@@ -170,12 +172,35 @@ def init_singletons_mlx(avatar_ref_path: str = None):
     _preload_avatar_tensors()
 
 
+def init_singletons_tinygrad(avatar_ref_path: str = None):
+    """tinygrad singletons (AF_BACKEND=tinygrad): clients for the tinygrad model services and
+    tinygrad's own LLM server. See tinygrad_backend/README.md."""
+    global AGENT, STT, LLM, TTS, FACE_CROPPER, AVATAR_REF_TENSOR, AVATAR_WORKER
+    from tinygrad_backend import app as tg
+    AGENT, STT, TTS = tg.connect()
+    FACE_CROPPER = None
+    LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "qwen3-4b"),
+                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+    LLM.warmup()
+    ref_path = avatar_ref_path or str(ROOT / "data/rumi.jpg")
+    AVATAR_REF_TENSOR = _preprocess_avatar(ref_path)
+    AVATAR_WORKER = tg.avatar_worker(AVATAR_REF_TENSOR)
+    AVATAR_WORKER.start()
+    AVATAR_WORKER._warmup_done.wait()
+    if AVATAR_WORKER.pipe is None:
+        raise RuntimeError("tinygrad avatar worker failed to warm up (see log)")
+    log.info("avatar worker ready")
+    _preload_avatar_tensors()
+
+
 def init_singletons(avatar_ref_path: str = None, single_gpu: bool = False):
     global AGENT, STT, LLM, TTS, FACE_CROPPER, AVATAR_REF_TENSOR
     if AGENT is not None:
         return
     if BACKEND == "mlx":
         return init_singletons_mlx(avatar_ref_path)
+    if BACKEND == "tinygrad":
+        return init_singletons_tinygrad(avatar_ref_path)
 
     # Load Parakeet STT FIRST so onnxruntime-gpu creates its CUDA/cuBLAS
     # context on a clean device. If torch initializes CUDA first, ORT's
@@ -670,7 +695,10 @@ def make_vad(session: Session) -> VADWorker:
             on_phrase=lambda phrase: session.chat("avatar", phrase),
         ))
 
-    return VADWorker(
+    vad_cls = VADWorker
+    if BACKEND == "tinygrad":
+        from tinygrad_backend.app import make_vad as vad_cls
+    return vad_cls(
         audio_ring=session.user_audio_ring,
         smart_turn_onnx_path=str(ROOT / "voicechat/models/smart-turn-v3.2-cpu.onnx"),
         on_start_of_speech=on_sos,
@@ -691,6 +719,9 @@ async def index(request):
 
 
 async def memory_stats(request):
+    if BACKEND == "tinygrad":
+        from tinygrad_backend.app import memory_stats as tg_memory_stats
+        return web.json_response(tg_memory_stats())
     import torch as _torch
     if BACKEND == "mlx":
         import mlx.core as mx
