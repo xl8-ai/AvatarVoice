@@ -20,10 +20,12 @@ its own environment, `tinygrad_backend/.venv`. The backend only runs when you st
 
 ## Setup
 
-1. A normal AvatarVoice checkout with its models (`install.sh`, or `uv sync` + `avatarvoice download`).
+1. A normal AvatarVoice checkout with its models (`install.sh`, or `git clone --recurse-submodules` + `uv sync` +
+   `uv run python scripts/download_models.py`).
 2. The model ports, checked out **next to** AvatarVoice (or set `AF_TINYGRAD_MODELS` to their parent directory):
-   ```
-   ../parakeet-tinygrad  ../turn-tinygrad  ../phonon-tinygrad  ../avatarforcing-tinygrad  ../s3fd-tinygrad
+   ```bash
+   cd ..   # AvatarVoice's parent directory
+   for m in parakeet turn phonon avatarforcing s3fd; do git clone https://github.com/johnrobinsn/$m-tinygrad.git; done
    ```
 3. The tinygrad environment (tinygrad master, pinned):
    ```bash
@@ -43,7 +45,7 @@ Ctrl-C stops everything.
 
 **The first start on a machine is slow.** Every service searches for fast kernels (tinygrad's BEAM search) and
 captures a graph for every input shape it can meet, before it accepts requests. That takes tens of minutes the first
-time on an M5. The results are cached (`~/.cache/tinygrad`), and later starts take ~90 s. The first reply or two
+time on an M5. The results are cached (tinygrad's cache: `~/Library/Caches/tinygrad` on macOS, `~/.cache/tinygrad` on Linux), and later starts take ~90 s. The first reply or two
 after a start are also slower, while shapes the warm-up doesn't cover are compiled.
 
 ### Profiles
