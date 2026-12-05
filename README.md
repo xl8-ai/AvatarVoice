@@ -10,6 +10,8 @@ Runs on two platforms from the same code:
   
 - **Linux + NVIDIA** — works well on a single NVIDIA Blackwell GPU with 32 GB+ VRAM (hosts the full avatar pipeline + a 4B LLM alongside). Default configuration is single-GPU; a `--dual-gpu` opt-in splits the avatar onto a second card for extra headroom.
 
+- **tinygrad (experimental, opt-in)** — every model on [tinygrad](https://github.com/tinygrad/tinygrad), with the same model code on an Apple GPU or an NVIDIA RTX 5090. It has its own environment and launcher and never replaces the defaults above; see [`tinygrad_backend/README.md`](tinygrad_backend/README.md).
+
 Wraps [AvatarForcing](https://github.com/TaekyungKi/AvatarForcing) (Ki et al., CVPR 2026) in a voice-chat loop (Silero VAD + Smart Turn + Parakeet STT + LLM + Phonon TTS + wav2vec batching), plus the streaming infrastructure needed to keep the model generating indefinitely on a single GPU.
 
 [Blog Article: https://www.storminthecastle.com/posts/avatar-voice/](https://www.storminthecastle.com/posts/avatar-voice/)
@@ -43,6 +45,8 @@ The pipeline, rings, VAD/turn detection, TTS and WebRTC are shared; the backend 
 | STT | Parakeet TDT 0.6B v2 via onnx-asr (`AF_STT=whisper`: faster-whisper) | Parakeet TDT 0.6B v2 on MLX (as in [macvoice](https://github.com/johnrobinsn/macvoice)) |
 | LLM | vLLM | `mlx_lm.server` (any OpenAI-compatible server works for either) |
 | TTS · VAD · turn detection | Phonon · Silero · Smart Turn | same |
+
+An opt-in third backend, `tinygrad`, runs every model on tinygrad (Apple GPU or NVIDIA); it is only started by its own launcher. See [`tinygrad_backend/README.md`](tinygrad_backend/README.md).
 
 ## Numbers
 
@@ -98,7 +102,8 @@ AvatarVoice/
 ├── mlx_port/                MLX port of the flow transformer + sampler, fast MPS decoder kernels,
 │                            weight converter, equivalence tests, benchmarks (MLX_PERF.md);
 │                            standalone package: johnrobinsn/avatarforcing-mlx
-├── data/                    avatar portraits (rumi, vicky, ken); sources in data/CREDITS.md
+├── tinygrad_backend/        opt-in tinygrad backend: own environment, model services, launcher (README inside)
+├── data/                    avatar portraits (rumi, vicky, ken, amber); sources in data/CREDITS.md
 └── avatarforcing/           submodule → johnrobinsn/AvatarForcing (fork of TaekyungKi's)
 ```
 
@@ -232,7 +237,7 @@ uv run python voicechat/server.py --port 8082
 
 | Var | Default | Backend | Notes |
 |---|---|---|---|
-| `AF_BACKEND` | `mlx` on macOS, else `torch` | both | Inference backend. |
+| `AF_BACKEND` | `mlx` on macOS, else `torch` | both | Inference backend. `tinygrad` is set only by `python -m tinygrad_backend.launch`. |
 | `AF_PORT` | `8082` | both | Server port. |
 | `AF_LLM_MODEL` | `cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit` / `mlx-community/Qwen3-4B-Instruct-2507-4bit` | both | LLM model name sent to the OpenAI-compatible server. |
 | `AF_STT` | `parakeet` | torch | STT backend on Linux. `parakeet` = Parakeet-TDT-0.6b-v2 via onnx-asr (onnxruntime-gpu); `whisper` = faster-whisper distil-large-v3. (macOS always uses Parakeet on MLX.) |

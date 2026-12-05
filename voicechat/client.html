@@ -6,6 +6,8 @@
 <style>
   body { font-family: -apple-system, system-ui, sans-serif; margin: 2rem; background: #111; color: #eee; }
   h1 { font-weight: 300; }
+  .backend { font-size: 0.55em; color: #888; }
+  .backend:not(:empty)::before { content: "on "; }
   .row { display: flex; gap: 2rem; align-items: flex-start; flex-wrap: wrap; }
   button { padding: .5rem 1rem; font-size: 1rem; cursor: pointer; border: 1px solid #444; background: #222; color: #eee; border-radius: 4px; }
   button:disabled { opacity: .4; cursor: not-allowed; }
@@ -115,7 +117,7 @@
     <button id="k-reset">Reset defaults</button>
   </div>
 </div>
-<h1>AvatarForcing — voice chat <span id="state" class="pill">disconnected</span></h1>
+<h1>AvatarForcing — voice chat <span id="backend" class="backend"></span> <span id="state" class="pill">disconnected</span></h1>
 <div id="picker">
   <span class="label">avatar:</span>
   <span id="thumbs"></span>
@@ -229,6 +231,7 @@ async function loadAvatars(){
   const r = await fetch('/avatars');
   const d = await r.json();
   selectedAvatarId = d.current;
+  if (d.backend) document.getElementById('backend').textContent = d.backend;
   const wrap = document.getElementById('thumbs');
   wrap.innerHTML = '';
   for (const a of d.avatars){

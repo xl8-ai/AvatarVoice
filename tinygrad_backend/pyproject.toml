@@ -1,0 +1,23 @@
+# The tinygrad backend's own environment (tinygrad_backend/.venv), separate from AvatarVoice's so that installing or
+# updating it never changes the MLX/CUDA setup:  uv sync --project tinygrad_backend
+# It runs the model services and tinygrad's LLM server; AvatarVoice's web server stays in AvatarVoice's environment.
+[project]
+name = "avatarvoice-tinygrad-backend"
+version = "0.0.1"
+description = "AvatarVoice's tinygrad backend: every model on tinygrad (opt-in)"
+license = { text = "CC-BY-NC-4.0" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "tinygrad @ git+https://github.com/tinygrad/tinygrad.git@7a829f31f872f883c2233e34ecf25762dffbc44e",
+    # what the model ports need (they're checkouts next to AvatarVoice, see service.py)
+    "numpy",
+    "pyyaml",
+    "pillow",
+    "tokenizers",
+    "huggingface_hub",
+    "jinja2",                   # tinygrad.llm chat templates
+    "opencv-python-headless",   # portrait crop/resize
+]
+
+[tool.uv]
+package = false
