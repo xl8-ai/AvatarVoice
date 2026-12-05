@@ -759,6 +759,7 @@ AVATAR_CATALOG = [
     {"id": "rumi",  "file": "rumi.jpg",  "name": "Rumi",  "gender": "female"},
     {"id": "vicky", "file": "vicky.jpg", "name": "Vicky", "gender": "female"},
     {"id": "ken",   "file": "ken.jpg",   "name": "Ken",   "gender": "male"},
+    {"id": "amber", "file": "amber.jpg", "name": "Amber", "gender": "female"},
 ]
 # Currently selected (updated by /set-avatar).
 CURRENT_AVATAR = {"id": "rumi", "file": "rumi.jpg", "name": "Rumi", "gender": "female"}
