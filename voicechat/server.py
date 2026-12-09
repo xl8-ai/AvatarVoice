@@ -713,6 +713,58 @@ PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
 
 
+class _SayLLM:
+    """Stands in for the LLM so reply_pipeline speaks the given text as it is."""
+    def __init__(self, text: str): self.text = text
+    async def stream(self, _user_text: str):
+        yield self.text
+
+
+async def speak(request):
+    """POST /speak {"text": "...", "session_id": optional, "interrupt": optional bool}
+
+    Makes the avatar say `text` (an outside program such as a demo agent writes the words;
+    the avatar only voices them). Needs AF_SPEAK_TOKEN: send it as `Authorization: Bearer <token>`.
+    Without that variable the endpoint is off. Without session_id the newest session speaks.
+    Without interrupt, speech that is still playing finishes first.
+    """
+    token = os.environ.get("AF_SPEAK_TOKEN")
+    if not token:
+        return web.json_response({"error": "speak endpoint disabled (set AF_SPEAK_TOKEN)"}, status=404)
+    if request.headers.get("Authorization", "") != f"Bearer {token}":
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+        text = str(data.get("text", "")).strip()
+    except Exception:
+        return web.json_response({"error": "expected JSON {\"text\": ...}"}, status=400)
+    if not text:
+        return web.json_response({"error": "empty text"}, status=400)
+    sid = data.get("session_id")
+    sess = SESSIONS.get(sid) if sid else (list(SESSIONS.values())[-1] if SESSIONS else None)
+    if sess is None:
+        return web.json_response({"error": "no active session"}, status=409)
+    prev = sess.reply_task
+    if prev and not prev.done():
+        if data.get("interrupt"):
+            prev.cancel()
+            if AVATAR_WORKER is not None:
+                AVATAR_WORKER.barge_in(max(0.0, sess.now() - (_playback_delay(AVATAR_WORKER) + sess.lipsync_offset_s)))
+        else:
+            try: await asyncio.shield(prev)
+            except BaseException: pass
+    sess.reply_task = asyncio.create_task(reply_pipeline(
+        text, _SayLLM(text), TTS, AGENT.G,
+        feat_ring=sess.avatar_audio_feat_ring,
+        pcm_ring=sess.avatar_audio_pcm_ring,
+        now_fn=sess.now,
+        worker=AVATAR_WORKER,
+        on_phrase=lambda phrase: sess.chat("avatar", phrase),
+    ))
+    return web.json_response({"ok": True, "session_id": sess.id})
+
+
+
 async def index(request):
     html = (ROOT / "voicechat/client.html").read_text()
     return web.Response(text=html, content_type="text/html")
@@ -1033,6 +1085,7 @@ def main():
     app.router.add_get("/thumb/{id}", thumb)
     app.router.add_post("/set-avatar", set_avatar)
     app.router.add_post("/offer", offer)
+    app.router.add_post("/speak", speak)
     app.on_shutdown.append(on_shutdown)
 
     log.info(f"voice-chat server listening on http://<host>:{args.port}")
