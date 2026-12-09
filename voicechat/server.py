@@ -727,6 +727,8 @@ async def speak(request):
     the avatar only voices them). Needs AF_SPEAK_TOKEN: send it as `Authorization: Bearer <token>`.
     Without that variable the endpoint is off. Without session_id the newest session speaks.
     Without interrupt, speech that is still playing finishes first.
+    With "wait": true the reply comes once the text is queued, with `playing_for_s` (how long the avatar still talks)
+    and `interrupted` (a visitor cut in first).
     """
     token = os.environ.get("AF_SPEAK_TOKEN")
     if not token:
@@ -761,7 +763,20 @@ async def speak(request):
         worker=AVATAR_WORKER,
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
     ))
-    return web.json_response({"ok": True, "session_id": sess.id})
+    if not data.get("wait"):
+        return web.json_response({"ok": True, "session_id": sess.id})
+    # Wait until the text is queued, then say how long it still plays: TTS runs faster than
+    # realtime, so the pipeline finishes long before the avatar has finished talking.
+    task = sess.reply_task
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():
+            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+        raise
+    delay = (_playback_delay(AVATAR_WORKER) if AVATAR_WORKER is not None else 0.0) + sess.lipsync_offset_s
+    playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
+    return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2)})
 
 
 
