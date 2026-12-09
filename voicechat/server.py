@@ -780,6 +780,14 @@ async def speak(request):
 
 
 
+async def sessions_status(request):
+    """GET /sessions: how many browser sessions are connected (same bearer token as /speak)."""
+    token = os.environ.get("AF_SPEAK_TOKEN")
+    if not token or request.headers.get("Authorization", "") != f"Bearer {token}":
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return web.json_response({"sessions": len(SESSIONS)})
+
+
 async def index(request):
     html = (ROOT / "voicechat/client.html").read_text()
     return web.Response(text=html, content_type="text/html")
@@ -1101,6 +1109,7 @@ def main():
     app.router.add_post("/set-avatar", set_avatar)
     app.router.add_post("/offer", offer)
     app.router.add_post("/speak", speak)
+    app.router.add_get("/sessions", sessions_status)
     app.on_shutdown.append(on_shutdown)
 
     log.info(f"voice-chat server listening on http://<host>:{args.port}")
