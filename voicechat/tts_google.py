@@ -1,0 +1,81 @@
+"""Google Cloud Text-to-Speech as the avatar's voice (instead of the bundled Phonon model).
+
+Why: Phonon is English-only and a small model; Chirp 3 HD voices are cleaner and cover many languages.
+The avatar's face follows whatever audio it is given, so the voice can be swapped freely.
+
+Turn it on with AF_TTS_BACKEND=google and GOOGLE_TTS_API_KEY (a key limited to the Text-to-Speech API).
+Optional: AF_GOOGLE_TTS_VOICE (default en-US-Chirp3-HD-Aoede; the language code is the first two
+parts of the voice name, e.g. ko-KR-Chirp3-HD-Aoede), AF_GOOGLE_TTS_RATE (speaking rate, default 1.0).
+"""
+from __future__ import annotations
+
+import base64
+import logging
+import os
+from typing import AsyncIterator, Awaitable, Callable
+
+import numpy as np
+
+log = logging.getLogger("tts-google")
+
+URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
+DEFAULT_VOICE = "en-US-Chirp3-HD-Aoede"
+CHUNK_SECONDS = 0.5
+
+
+def language_of(voice: str) -> str:
+    """'ko-KR-Chirp3-HD-Aoede' -> 'ko-KR'."""
+    parts = voice.split("-")
+    return "-".join(parts[:2]) if len(parts) >= 2 else "en-US"
+
+
+def pcm_from_wav(data: bytes) -> np.ndarray:
+    """Float32 samples from a LINEAR16 response (Google prepends a WAV header)."""
+    if data[:4] == b"RIFF":
+        i = data.find(b"data")
+        data = data[i + 8:] if i >= 0 else data[44:]
+    if len(data) % 2:
+        data = data[:-1]
+    return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+
+
+class GoogleTTS:
+    sample_rate = 24000
+
+    def __init__(self, voice: str | None = None, api_key: str | None = None,
+                 post: Callable[[str, dict, dict], Awaitable[dict]] | None = None):
+        self.voice = voice or os.environ.get("AF_GOOGLE_TTS_VOICE", DEFAULT_VOICE)
+        self._key = api_key or os.environ.get("GOOGLE_TTS_API_KEY", "")
+        self._rate = float(os.environ.get("AF_GOOGLE_TTS_RATE", "1.0"))
+        self._post = post or self._http_post
+        self._client = None
+        if not self._key and post is None:
+            raise RuntimeError("GOOGLE_TTS_API_KEY is not set")
+        log.info(f"Google TTS voice={self.voice}")
+
+    def set_voice(self, voice: str) -> None:
+        if voice and voice != self.voice:
+            log.info(f"tts voice: {self.voice!r} -> {voice!r}")
+            self.voice = voice
+
+    async def _http_post(self, url: str, headers: dict, body: dict) -> dict:
+        import httpx
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
+        r = await self._client.post(url, headers=headers, json=body)
+        if r.status_code != 200:
+            # The body names the problem (quota, bad voice); the key is in a header, never in the URL or the log.
+            raise RuntimeError(f"Google TTS HTTP {r.status_code}: {r.text[:200]}")
+        return r.json()
+
+    async def stream(self, text: str) -> AsyncIterator[np.ndarray]:
+        body = {
+            "input": {"text": text},
+            "voice": {"languageCode": language_of(self.voice), "name": self.voice},
+            "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": self.sample_rate, "speakingRate": self._rate},
+        }
+        res = await self._post(URL, {"x-goog-api-key": self._key}, body)
+        audio = pcm_from_wav(base64.b64decode(res.get("audioContent", "")))
+        step = int(self.sample_rate * CHUNK_SECONDS)
+        for i in range(0, audio.size, step):
+            yield audio[i:i + step]

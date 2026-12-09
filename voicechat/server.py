@@ -56,7 +56,7 @@ from voicechat.face_crop import FaceCropper
 from voicechat.vad import VADWorker, TurnDetectorConfig
 from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
-from voicechat.tts import PhononTTS, resample_24k_to_48k
+from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.avatar_worker import AvatarWorker
 
@@ -152,7 +152,7 @@ def init_singletons_mlx(avatar_ref_path: str = None):
     log.info("loading Parakeet STT (MLX)")
     STT = ParakeetMLXSTT()
     log.info("loading Phonon TTS")
-    TTS = PhononTTS()
+    TTS = make_tts()
     log.info("creating LLM client")
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"),
                      base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
@@ -274,7 +274,7 @@ def init_singletons(avatar_ref_path: str = None, single_gpu: bool = False):
         STT = WhisperSTT(device=aux_device)
 
     log.info("loading Phonon TTS")
-    TTS = PhononTTS()
+    TTS = make_tts()
 
     log.info("creating vLLM client")
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"),
@@ -929,8 +929,13 @@ async def set_avatar(request):
     LLM.reset()   # fresh conversation with the new persona
     # Match TTS voice to gender so the avatar sounds plausible.
     if TTS is not None:
-        voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
-                 else PhononTTS.DEFAULT_VOICE_FEMALE)
+        if hasattr(TTS, "voice") and "Chirp" in str(TTS.voice):
+            # Google voices keep their language: swap only the speaker (Charon: male, Aoede: female).
+            head = str(TTS.voice).rsplit("-", 1)[0]
+            voice = f"{head}-{'Charon' if gender == 'male' else 'Aoede'}"
+        else:
+            voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
+                     else PhononTTS.DEFAULT_VOICE_FEMALE)
         TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
                       "name": display_name, "gender": gender}
@@ -1095,6 +1100,39 @@ def _add_public_candidates(sdp: str) -> str:
     return "\r\n".join(out) + "\r\n"
 
 
+async def prewarm_session(app):
+    """AF_PREWARM=1: run one throwaway session right after start-up, so the first visitor does not wait
+    for the avatar's first-session priming (about 45 s on a fresh start). Stops at once if a real session
+    connects meanwhile."""
+    if os.environ.get("AF_PREWARM", "0") != "1" or AVATAR_WORKER is None:
+        return
+
+    async def go():
+        w = AVATAR_WORKER
+        t0 = time.monotonic()
+        while not w.warmup_done():
+            await asyncio.sleep(0.5)
+        if SESSIONS:
+            return
+        sess = Session("prewarm")
+        sess.worker = w
+        w.start_session(uv_ring=sess.user_video_ring, af_ring=sess.avatar_audio_feat_ring, pcm_ring=sess.avatar_audio_pcm_ring,
+                        out_q=sess.out_video_q, now_fn=sess.now, playhead_fn=lambda: sess.video_playhead)
+        w.submit_tts("warm-up", np.zeros(16000 * 3, dtype=np.float32))
+        frames = 0
+        while frames < 75 and time.monotonic() - t0 < 180 and not SESSIONS:
+            try:
+                sess.out_video_q.get_nowait()
+                frames += 1
+            except queue.Empty:
+                await asyncio.sleep(0.05)
+        if not SESSIONS:
+            w.end_session()
+        log.info(f"prewarm session done: {frames} frames in {time.monotonic() - t0:.1f}s")
+
+    app["prewarm"] = asyncio.create_task(go())
+
+
 async def on_shutdown(app):
     await asyncio.gather(*[s.close() for s in SESSIONS.values()], return_exceptions=True)
     await asyncio.gather(*[pc.close() for pc in PCS], return_exceptions=True)
@@ -1132,6 +1170,7 @@ def main():
     app.router.add_post("/offer", offer)
     app.router.add_post("/speak", speak)
     app.router.add_get("/sessions", sessions_status)
+    app.on_startup.append(prewarm_session)
     app.on_shutdown.append(on_shutdown)
 
     log.info(f"voice-chat server listening on http://<host>:{args.port}")
