@@ -1046,7 +1046,7 @@ async def offer(request):
     # (fe80:/fd*:), Docker bridge (172.17.*, 172.18.*), Tailscale (100.64/10),
     # and the loopback-stun placeholder. Dramatically cuts the connectivity-
     # check time because the browser isn't trying every path.
-    sdp = _trim_ice_candidates(pc.localDescription.sdp)
+    sdp = _add_public_candidates(_trim_ice_candidates(pc.localDescription.sdp))
     return web.json_response({"sdp": sdp, "type": pc.localDescription.type})
 
 
@@ -1071,6 +1071,28 @@ def _trim_ice_candidates(sdp: str) -> str:
     if dropped:
         log.info(f"ICE: trimmed {dropped} candidate(s) from answer SDP")
     return "\r\n".join(kept) + "\r\n"
+
+
+def _add_public_candidates(sdp: str) -> str:
+    """Behind a 1:1 NAT (an EC2 instance) the server only knows its private address, which a browser
+    elsewhere cannot reach. With AF_PUBLIC_IP set, add a candidate with that address for every
+    private IPv4 host candidate (the NAT keeps the port)."""
+    public = os.environ.get("AF_PUBLIC_IP", "").strip()
+    if not public:
+        return sdp
+    out = []
+    for line in sdp.splitlines():
+        out.append(line)
+        parts = line.split(" ")
+        # a=candidate:<foundation> <component> <proto> <priority> <ip> <port> typ host
+        if line.startswith("a=candidate:") and len(parts) >= 8 and parts[2].lower() == "udp" and parts[6] == "typ" and parts[7] == "host" and parts[4].count(".") == 3:
+            pub = list(parts)
+            pub[0] = "a=candidate:" + "9" + parts[0][len("a=candidate:"):]
+            pub[3] = str(max(1, int(parts[3]) - 1))
+            pub[4] = public
+            out.append(" ".join(pub))
+    log.info(f"ICE: advertising public address {public}")
+    return "\r\n".join(out) + "\r\n"
 
 
 async def on_shutdown(app):
