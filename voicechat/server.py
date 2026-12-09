@@ -1133,6 +1133,15 @@ async def prewarm_session(app):
     app["prewarm"] = asyncio.create_task(go())
 
 
+async def preload_tts(app):
+    """AF_TTS_PRELOAD_FILE: phrases (one per line) to synthesise at start-up, so the avatar's quick acknowledgements start at once."""
+    path = os.environ.get("AF_TTS_PRELOAD_FILE")
+    if not path or TTS is None or not hasattr(TTS, "preload"):
+        return
+    phrases = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
+    app["preload_tts"] = asyncio.create_task(TTS.preload(phrases))
+
+
 async def on_shutdown(app):
     await asyncio.gather(*[s.close() for s in SESSIONS.values()], return_exceptions=True)
     await asyncio.gather(*[pc.close() for pc in PCS], return_exceptions=True)
@@ -1171,6 +1180,7 @@ def main():
     app.router.add_post("/speak", speak)
     app.router.add_get("/sessions", sessions_status)
     app.on_startup.append(prewarm_session)
+    app.on_startup.append(preload_tts)
     app.on_shutdown.append(on_shutdown)
 
     log.info(f"voice-chat server listening on http://<host>:{args.port}")

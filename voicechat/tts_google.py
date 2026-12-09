@@ -49,6 +49,7 @@ class GoogleTTS:
         self._rate = float(os.environ.get("AF_GOOGLE_TTS_RATE", "1.0"))
         self._post = post or self._http_post
         self._client = None
+        self._cache: dict[tuple[str, str], np.ndarray] = {}
         if not self._key and post is None:
             raise RuntimeError("GOOGLE_TTS_API_KEY is not set")
         log.info(f"Google TTS voice={self.voice}")
@@ -68,7 +69,12 @@ class GoogleTTS:
             raise RuntimeError(f"Google TTS HTTP {r.status_code}: {r.text[:200]}")
         return r.json()
 
-    async def stream(self, text: str) -> AsyncIterator[np.ndarray]:
+    async def synth(self, text: str) -> np.ndarray:
+        """All the audio for `text`. Repeated phrases (acknowledgements such as "I see.") are kept, so they start at once."""
+        key = (self.voice, text)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
         body = {
             "input": {"text": text},
             "voice": {"languageCode": language_of(self.voice), "name": self.voice},
@@ -76,6 +82,21 @@ class GoogleTTS:
         }
         res = await self._post(URL, {"x-goog-api-key": self._key}, body)
         audio = pcm_from_wav(base64.b64decode(res.get("audioContent", "")))
+        if len(text) <= 80:
+            if len(self._cache) >= 200:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[key] = audio
+        return audio
+
+    async def preload(self, phrases) -> None:
+        for p in phrases:
+            try:
+                await self.synth(p)
+            except Exception as e:
+                log.warning(f"preload failed for {p!r}: {e}")
+
+    async def stream(self, text: str) -> AsyncIterator[np.ndarray]:
+        audio = await self.synth(text)
         step = int(self.sample_rate * CHUNK_SECONDS)
         for i in range(0, audio.size, step):
             yield audio[i:i + step]

@@ -39,3 +39,22 @@ def test_stream_posts_voice_and_returns_chunks():
     assert seen["headers"] == {"x-goog-api-key": "k"}      # the key is a header, not part of the address
     assert "key=" not in seen["url"]
     assert len(chunks) == 4 and sum(c.size for c in chunks) == 48000   # two seconds in half-second chunks
+
+
+def test_repeated_short_phrases_are_synthesised_once():
+    calls = []
+
+    async def post(url, headers, body):
+        calls.append(body["input"]["text"])
+        return {"audioContent": base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()}
+
+    tts = GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=post)
+
+    async def run():
+        for _ in range(3):
+            async for _c in tts.stream("I see."):
+                pass
+        await tts.preload(["Good question.", "I see."])
+
+    asyncio.run(run())
+    assert calls == ["I see.", "Good question."]
