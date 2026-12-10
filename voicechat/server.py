@@ -732,7 +732,7 @@ class _SayLLM:
 
 
 def _start_say(sess, text: str) -> "asyncio.Task":
-    return asyncio.create_task(reply_pipeline(
+    task = asyncio.create_task(reply_pipeline(
         text, _SayLLM(text), TTS, AGENT.G,
         feat_ring=sess.avatar_audio_feat_ring,
         pcm_ring=sess.avatar_audio_pcm_ring,
@@ -740,6 +740,9 @@ def _start_say(sess, text: str) -> "asyncio.Task":
         worker=AVATAR_WORKER,
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
     ))
+    # What the avatar said reaches the model's history, so the visitor's next turn is answered knowing it (not when the speech was cut).
+    task.add_done_callback(lambda t: LLM.note_spoken(text) if LLM is not None and not t.cancelled() and t.exception() is None else None)
+    return task
 
 
 SPEAK_API = SpeakApi(SESSIONS, lambda: ACTIVE_SESSION, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say)

@@ -54,6 +54,19 @@ class VLLMClient:
     def reset(self):
         self.history.clear()
 
+    def note_spoken(self, text: str) -> None:
+        """Record a line the avatar said that did not come from this model (an outside program's /speak), so the next turn's model knows
+        it was said. Joins the assistant message before it when there is one (turns alternate); the history stays within its limit."""
+        text = (text or "").strip()
+        if not text:
+            return
+        if self.history and self.history[-1]["role"] == "assistant":
+            self.history[-1] = {"role": "assistant", "content": f'{self.history[-1]["content"]} {text}'}
+        else:
+            self.history.append({"role": "assistant", "content": text})
+        if len(self.history) > self.max_history * 2:
+            self.history = self.history[-self.max_history * 2:]
+
     async def close(self):
         await self._client.aclose()
 
