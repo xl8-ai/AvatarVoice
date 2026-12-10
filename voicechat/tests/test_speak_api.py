@@ -50,6 +50,11 @@ class Rig:
         self.reply_s = reply_s
         self.env = {"AF_SPEAK_TOKEN": TOKEN} if env is None else env
         self.recorded = []
+        # What each reply hands to the worker: `phrases` phrases, settled at once unless `hold` (a test then calls `settle()`), counted as failed if `fail`.
+        self.phrases = 1
+        self.hold = False
+        self.fail = False
+        self.tags = []
         self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, on_spoken=((lambda text, mark: self.recorded.append(text)) if record else None), spoken_mark=lambda: 'mark', environ=self.env, settle_timeout_s=settle_timeout_s)
 
     def _get_active(self):
@@ -57,12 +62,23 @@ class Rig:
             return self.sessions.get(self.active) or FakeSession(self.active)
         return list(self.sessions.values())[-1] if self.sessions else None
 
-    def _start(self, sess, text):
+    def settle(self):
+        for tag in self.tags:
+            tag.settled = tag.submitted
+
+    def _start(self, sess, text, tag=None):
         async def reply():
             self.running += 1
             self.max_running = max(self.max_running, self.running)
             try:
                 self.spoken.append(text)
+                if tag is not None:
+                    self.tags.append(tag)
+                    tag.submitted += self.phrases
+                    if not self.hold:
+                        tag.settled += self.phrases
+                    if self.fail:
+                        tag.failed += self.phrases
                 await asyncio.sleep(self.reply_s)
             finally:
                 self.running -= 1
@@ -217,12 +233,12 @@ def test_a_session_that_closed_while_the_request_waited_gets_no_speech():
 def test_wait_reports_how_long_the_speech_plays_only_after_the_worker_has_scheduled_it():
     rig = Rig()
     sess = rig.sessions["s1"]
-    rig.worker.tts_pending = 1                      # handed to the worker, not in the rings yet
+    rig.hold = True                      # handed to the worker, not in the rings yet
 
     async def worker_catches_up():
         await asyncio.sleep(0.1)
         sess.avatar_audio_pcm_ring.write_ts = 103.5  # the line lands in the ring
-        rig.worker.tts_pending = 0
+        rig.settle()
 
     async def body(c):
         task = asyncio.ensure_future(worker_catches_up())
@@ -237,7 +253,7 @@ def test_wait_reports_how_long_the_speech_plays_only_after_the_worker_has_schedu
 
 def test_wait_does_not_hang_when_the_worker_never_settles():
     rig = Rig(settle_timeout_s=0.1)
-    rig.worker.tts_pending = 1
+    rig.hold = True
 
     async def body(c):
         r = await post(c, "/speak", {"text": "hello", "wait": True})
@@ -351,12 +367,12 @@ def test_a_stop_while_a_speak_waits_for_the_previous_reply_means_the_speak_start
 def test_a_later_speak_does_not_run_until_an_earlier_wait_request_has_measured():
     rig = Rig()
     sess = rig.sessions["s1"]
-    rig.worker.tts_pending = 1
+    rig.hold = True
 
     async def worker_catches_up():
         await asyncio.sleep(0.15)
         sess.avatar_audio_pcm_ring.write_ts = 102.0
-        rig.worker.tts_pending = 0
+        rig.settle()
 
     async def body(c):
         catch = asyncio.ensure_future(worker_catches_up())
@@ -398,7 +414,7 @@ def test_a_visitor_barge_in_stops_a_speak_that_is_waiting_for_the_previous_reply
 
 def test_a_visitor_barge_in_while_a_speak_waits_for_the_audio_reports_it_interrupted():
     rig = Rig()
-    rig.worker.tts_pending = 1                      # never settles by itself
+    rig.hold = True                      # never settles by itself
 
     async def body(c):
         first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
@@ -446,7 +462,7 @@ def test_a_voice_turn_whose_session_stopped_being_active_while_it_waited_starts_
 
 def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_session_meanwhile():
     rig = Rig(sessions=("s1",), active="s1")
-    rig.worker.tts_pending = 1
+    rig.hold = True
 
     async def body(c):
         first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
@@ -454,7 +470,7 @@ def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_ses
         # a newer /offer: the worker is on another session, its queued phrases were dropped and the pending count settled
         rig.sessions["s2"] = FakeSession("s2")
         rig.active = "s2"
-        rig.worker.tts_pending = 0
+        rig.settle()
         r = await first
         return await r.json()
     out = with_client(rig, body)
@@ -503,12 +519,12 @@ def test_a_line_that_was_cut_or_failed_or_overtaken_is_not_recorded():
     assert rig3.recorded == []
     # 4. a phrase failed on the way to the rings
     rig4 = Rig()
-    rig4.worker.tts_pending = 1
+    rig4.hold = True
     async def failed(c):
         first = asyncio.ensure_future(post(c, "/speak", {"text": "failed"}))
         await asyncio.sleep(0.05)
-        rig4.worker.tts_failed += 1               # the worker gave up on it ...
-        rig4.worker.tts_pending = 0               # ... and settled it
+        rig4.tags[-1].failed += 1                 # the worker gave up on it ...
+        rig4.settle()                             # ... and settled it
         await first
         await asyncio.sleep(0.1)
     with_client(rig4, failed)
@@ -526,13 +542,13 @@ def test_a_line_that_was_cut_or_failed_or_overtaken_is_not_recorded():
 
 def test_a_waited_speak_whose_phrase_failed_does_not_say_scheduled():
     rig = Rig()
-    rig.worker.tts_pending = 1
+    rig.hold = True
 
     async def body(c):
         first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
         await asyncio.sleep(0.05)
-        rig.worker.tts_failed += 1
-        rig.worker.tts_pending = 0
+        rig.tags[-1].failed += 1
+        rig.settle()
         r = await first
         return r.status, await r.json()
     status, out = with_client(rig, body)
@@ -552,11 +568,12 @@ def test_an_interrupting_speak_cuts_an_earlier_line_that_is_still_playing_so_it_
     rig.sessions["s1"].avatar_audio_pcm_ring.write_ts = 100.0 + 0.5 + 0.3     # the first line has 0.3 s still to play
     async def body(c):
         await post(c, "/speak", {"text": "first line"})
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.02)
+        rig.sessions["s1"].avatar_audio_pcm_ring.write_ts = 0.0               # the cut empties the ring: the second line plays for 0 s
         await post(c, "/speak", {"text": "second line", "interrupt": True})   # cuts the rings: "first line" never finishes
-        await asyncio.sleep(0.6)
+        await asyncio.gather(*list(rig.api._background))                       # every watcher has finished
     with_client(rig, body)
-    assert "first line" not in rig.recorded
+    assert rig.recorded == ["second line"], "the cut line is not recorded, and the line that played is (so nothing is hidden by recording nothing at all)"
     assert rig.worker.cuts, "playback was cut"
 
 
@@ -573,9 +590,41 @@ def test_the_mark_is_taken_when_the_line_is_asked_for_and_handed_back_with_it():
 
 
 def test_a_header_that_is_not_valid_utf8_is_unauthorised_not_an_error():
+    """Real invalid bytes on the wire (a client library would refuse to send them): the server must answer 401, not fail."""
     async def body(c):
-        r = await c.post("/speak", json={"text": "hi"}, headers={"Authorization": "Bearer \udcff\udcfe"})
-        assert r.status == 401
-        r = await c.get("/sessions", headers={"Authorization": "\udc80"})
-        assert r.status == 401
+        host, port = c.server.host, c.server.port
+        for path, method in (("/sessions", "GET"), ("/speak", "POST")):
+            reader, writer = await asyncio.open_connection(host, port)
+            payload = b"{}" if method == "POST" else b""
+            writer.write(method.encode() + b" " + path.encode() + b" HTTP/1.1\r\nHost: x\r\nContent-Length: " + str(len(payload)).encode()
+                         + b"\r\nAuthorization: Bearer \xff\xfe\r\nConnection: close\r\n\r\n" + payload)
+            await writer.drain()
+            status_line = (await reader.readline()).decode()
+            writer.close()
+            assert " 401 " in status_line, f"{path}: {status_line!r}"
     with_client(Rig(), body)
+
+
+def test_another_requests_failure_does_not_fail_this_one():
+    rig = Rig()                                    # this request's phrase is scheduled fine
+    rig.worker.tts_failed = 5                      # ... while some earlier phrase of another request failed in wav2vec
+    async def body(c):
+        first = await post(c, "/speak", {"text": "hello", "wait": True})
+        assert first.status == 200
+        out = await first.json()
+        assert out["scheduled"] is True and out["ok"] is True
+        await asyncio.gather(*list(rig.api._background))
+    with_client(rig, body)
+    assert rig.recorded == ["hello"], "and it is recorded as said"
+
+
+def test_a_text_that_produced_no_speech_is_not_reported_as_scheduled_or_recorded():
+    rig = Rig()
+    rig.phrases = 0                                # the reply submitted nothing (empty audio, or text with nothing to say)
+    async def body(c):
+        r = await post(c, "/speak", {"text": "...", "wait": True})
+        out = await r.json()
+        assert r.status == 422 and out["scheduled"] is False and "no speech" in out["error"]
+        await asyncio.gather(*list(rig.api._background))
+    with_client(rig, body)
+    assert rig.recorded == []

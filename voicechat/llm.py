@@ -36,6 +36,11 @@ class VLLMClient:
         self.history: List[dict] = []
         # Bumped by reset(): a line recorded for a conversation that has been cleared since belongs to nothing.
         self.generation = 0
+        # How many messages have been trimmed from the front of the history so far: marks count from the start of the conversation, so
+        # trimming does not move the place a mark points at.
+        self.trimmed = 0
+        # The assistant messages made for lines spoken from outside (so later lines at the same place join them, in order).
+        self._spoken: List[dict] = []
         self.max_history = max_history
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
 
@@ -56,32 +61,50 @@ class VLLMClient:
     def reset(self):
         self.history.clear()
         self.generation += 1
+        self.trimmed = 0
+        self._spoken = []
+
+    def _trim(self) -> None:
+        over = len(self.history) - self.max_history * 2
+        if over > 0:
+            del self.history[:over]
+            self.trimmed += over
 
     def mark(self) -> tuple:
-        """Where the conversation is now: (generation, length). Handed back to `note_spoken` so a line goes where it was said."""
-        return (self.generation, len(self.history))
+        """Where the conversation is now: (generation, number of messages so far, counted from its start). Handed back to `note_spoken`
+        so a line goes where it was said, whatever has been trimmed or added since."""
+        return (self.generation, self.trimmed + len(self.history))
 
     def note_spoken(self, text: str, mark: tuple | None = None) -> None:
         """Record a line the avatar said that did not come from this model (an outside program's /speak), so the next turn's model knows
-        it was said. With the `mark` taken when the line was asked for, it goes at that place in the conversation (a turn that landed
-        while it played stays after it) and is dropped if the conversation was reset meanwhile. It joins the assistant message before it
-        when there is one (turns alternate); the history stays within its limit."""
+        it was said. With the `mark` taken when the line was asked for, it goes at that place (a turn that landed while it played stays
+        after it); it is dropped if the conversation was reset since, or the place has been trimmed away. Turns keep alternating: the line
+        joins the assistant message before the place, or the one after it (an earlier line at the same place, or the model's reply to a turn
+        that was under way), and only otherwise makes a message of its own. Lines at the same place stay in the order they were recorded."""
         text = (text or "").strip()
         if not text:
             return
         if mark is not None:
-            generation, pos = mark
+            generation, absolute = mark
             if generation != self.generation:
+                return
+            pos = absolute - self.trimmed
+            if pos < 0:
                 return
             pos = min(pos, len(self.history))
         else:
             pos = len(self.history)
+        self._spoken = [m for m in self._spoken if any(m is h for h in self.history)]
         if pos > 0 and self.history[pos - 1]["role"] == "assistant":
-            self.history[pos - 1] = {"role": "assistant", "content": f'{self.history[pos - 1]["content"]} {text}'}
+            self.history[pos - 1]["content"] = f'{self.history[pos - 1]["content"]} {text}'
+        elif pos < len(self.history) and self.history[pos]["role"] == "assistant":
+            after = self.history[pos]
+            after["content"] = f'{after["content"]} {text}' if any(after is m for m in self._spoken) else f'{text} {after["content"]}'
         else:
-            self.history.insert(pos, {"role": "assistant", "content": text})
-        if len(self.history) > self.max_history * 2:
-            self.history = self.history[-self.max_history * 2:]
+            msg = {"role": "assistant", "content": text}
+            self.history.insert(pos, msg)
+            self._spoken.append(msg)
+        self._trim()
 
     async def close(self):
         await self._client.aclose()
@@ -127,9 +150,7 @@ class VLLMClient:
         # Record in history
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": text})
-        # Trim
-        if len(self.history) > self.max_history * 2:
-            self.history = self.history[-self.max_history * 2:]
+        self._trim()
 
     @staticmethod
     def phrase_batcher() -> callable:

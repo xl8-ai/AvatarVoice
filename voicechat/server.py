@@ -727,7 +727,7 @@ class _SayLLM:
         yield self.text
 
 
-def _start_say(sess, text: str) -> "asyncio.Task":
+def _start_say(sess, text: str, tag) -> "asyncio.Task":
     return asyncio.create_task(reply_pipeline(
         text, _SayLLM(text), TTS, AGENT.G,
         feat_ring=sess.avatar_audio_feat_ring,
@@ -735,6 +735,7 @@ def _start_say(sess, text: str) -> "asyncio.Task":
         now_fn=sess.now,
         worker=AVATAR_WORKER,
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
+        owner=tag,   # counts what this /speak handed to the worker (see PhraseTag)
     ))
 
 

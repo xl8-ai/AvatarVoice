@@ -144,8 +144,12 @@ class AvatarWorker(threading.Thread):
         with self._tts_pending_lock:
             return self._tts_failed
 
-    def _tts_settled(self, n: int = 1, failed: bool = False) -> None:
+    def _tts_settled(self, n: int = 1, failed: bool = False, owner=None) -> None:
         with self._tts_pending_lock:
+            if owner is not None:
+                owner.settled += n
+                if failed:
+                    owner.failed += n
             if failed:
                 self._tts_failed += n
             if self._tts_pending < n:
@@ -184,14 +188,14 @@ class AvatarWorker(threading.Thread):
             # Drain any stale tts items from a previous session
             try:
                 while True:
-                    self.tts_in_q.get_nowait()
-                    self._tts_settled()
+                    item = self.tts_in_q.get_nowait()
+                    self._tts_settled(owner=item[3])
             except queue.Empty:
                 pass
             self._session_end.clear()
             self._session_ready.set()
 
-    def _handle_tts_item(self, phrase: str, pcm_16k: np.ndarray, epoch: int, encode, tag: str) -> None:
+    def _handle_tts_item(self, phrase: str, pcm_16k: np.ndarray, epoch: int, owner, encode, tag: str) -> None:
         """Run one queued phrase through wav2vec (`encode(pcm, n_frames)` -> feature array) and schedule it. However it ends, the phrase
         is settled exactly once: scheduled, dropped by a barge-in, or (here) failed, so `tts_pending` cannot stay stuck."""
         try:
@@ -207,10 +211,10 @@ class AvatarWorker(threading.Thread):
             ms = (time.perf_counter() - tt) * 1000
         except Exception:
             log.exception(f"[{tag}] phrase processing failed")
-            self._tts_settled(failed=True)
+            self._tts_settled(failed=True, owner=owner)
             return
         try:
-            self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag)   # settles the phrase itself, even when it raises
+            self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag, owner)   # settles the phrase itself, even when it raises
         except Exception:
             # A failure writing the rings must not end the wav2vec thread (no later phrase would be voiced) or the session loop.
             log.exception(f"[{tag}] scheduling the phrase failed")
@@ -220,21 +224,23 @@ class AvatarWorker(threading.Thread):
         with self._sched_lock:
             self._tts_epoch += 1
 
-    def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> None:
+    def submit_tts(self, phrase: str, pcm_16k: np.ndarray, owner=None) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
         wav2vec on this PCM between blocks and write features+pcm to the rings."""
         # Count it before it can be taken: the worker thread may dequeue and settle it the moment it is in the queue.
         with self._tts_pending_lock:
             self._tts_pending += 1
+            if owner is not None:
+                owner.submitted += 1
         # The phrase carries the epoch it was submitted in: a barge-in or a session change after this moves the epoch on, and the
         # phrase is then dropped when it finishes. (Sampling the epoch in the consumer, before it blocks waiting for work, would
         # give a phrase that arrives after such a change the OLD epoch and drop it wrongly.)
         with self._sched_lock:
             epoch = self._tts_epoch
         try:
-            self.tts_in_q.put_nowait((phrase, pcm_16k, epoch))
+            self.tts_in_q.put_nowait((phrase, pcm_16k, epoch, owner))
         except queue.Full:
-            self._tts_settled(failed=True)
+            self._tts_settled(failed=True, owner=owner)
             log.warning("tts_in_q full, dropping phrase")
 
     def barge_in(self, cut_ts: float) -> None:
@@ -250,9 +256,9 @@ class AvatarWorker(threading.Thread):
             dropped = 0
             while True:
                 try:
-                    self.tts_in_q.get_nowait()
+                    item = self.tts_in_q.get_nowait()
                     dropped += 1
-                    self._tts_settled()
+                    self._tts_settled(owner=item[3])
                 except queue.Empty:
                     break
             cut_s = max(0.0, self.pcm_ring.write_ts - cut_ts) if self.pcm_ring is not None else 0.0
@@ -275,7 +281,7 @@ class AvatarWorker(threading.Thread):
             self.af_ring.release_before(t)
 
     def _schedule_phrase(self, epoch: int, phrase: str, feats_np: np.ndarray,
-                         pcm_16k: np.ndarray, w2v_ms: float, tag: str) -> None:
+                         pcm_16k: np.ndarray, w2v_ms: float, tag: str, owner=None) -> None:
         """Write a wav2vec'd phrase into the rings at the start of the next block the
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
@@ -295,7 +301,7 @@ class AvatarWorker(threading.Thread):
         finally:
             # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;
             # an error is counted as a failure, so a waiting /speak does not report it as scheduled.
-            self._tts_settled(failed=not ok)
+            self._tts_settled(failed=not ok, owner=owner)
         if scheduled:
             log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                      f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
@@ -611,7 +617,7 @@ class AvatarWorker(threading.Thread):
 
         while not self._shutdown.is_set():
             try:
-                phrase, pcm_16k, epoch = self.tts_in_q.get(timeout=0.1)
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
             def encode(pcm, n_frames):
@@ -621,7 +627,7 @@ class AvatarWorker(threading.Thread):
                     feats = self.af.audio_encoder.inference(audio_tensor, seq_len=n_frames)
                 # .cpu() blocks the wav2vec thread on its own stream — not the main worker's default stream.
                 return feats[0].float().cpu().numpy()
-            self._handle_tts_item(phrase, pcm_16k, epoch, encode, "wav2vec-thread")
+            self._handle_tts_item(phrase, pcm_16k, epoch, owner, encode, "wav2vec-thread")
 
     def _drain_tts_queue(self):
         """Legacy in-thread wav2vec drain. No longer called — the dedicated
@@ -630,7 +636,7 @@ class AvatarWorker(threading.Thread):
         af = self.af
         while True:
             try:
-                phrase, pcm_16k, epoch = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             # Round UP to next whole video frame and zero-pad, instead of

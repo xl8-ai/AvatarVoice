@@ -168,8 +168,8 @@ def test_a_phrase_submitted_after_a_session_change_is_scheduled_even_if_the_cons
     w = make_worker()
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
     w.submit_tts("warm-up", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
     assert w.pcm_ring.writes, "the warm-up line reached the rings"
     assert w.tts_pending == 0
 
@@ -179,7 +179,7 @@ def test_a_phrase_submitted_before_a_barge_in_is_dropped_whatever_the_consumer_d
     w.submit_tts("before", PCM)
     item = w.tts_in_q.get_nowait()                  # taken by the consumer just before the barge-in
     w.barge_in(0.0)
-    w._schedule_phrase(item[2], item[0], FEATS, item[1], 1.0, "t")
+    w._schedule_phrase(item[2], item[0], FEATS, item[1], 1.0, "t", item[3])
     assert w.pcm_ring.writes == [] and w.tts_pending == 0
 
 
@@ -224,12 +224,12 @@ def test_the_rest_of_a_block_never_lands_on_the_next_sessions_queue():
 def test_a_phrase_that_fails_in_wav2vec_is_settled_and_writes_nothing():
     w = make_worker()
     w.submit_tts("p", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
 
     def boom(pcm_, n):
         raise RuntimeError("encoder failed")
 
-    w._handle_tts_item(phrase, pcm, epoch, boom, "t")
+    w._handle_tts_item(phrase, pcm, epoch, owner, boom, "t")
     assert w.tts_pending == 0 and w.pcm_ring.writes == [] and w.af_ring.writes == []
 
 
@@ -242,8 +242,8 @@ def test_a_phrase_that_encodes_is_padded_to_whole_frames_and_scheduled():
         return FEATS
 
     w.submit_tts("p", np.zeros(700, dtype=np.float32))
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, encode, "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, encode, "t")
     assert seen == {"n": 2, "size": 1280}
     assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
 
@@ -295,14 +295,14 @@ def test_an_error_writing_the_rings_settles_the_phrase_and_does_not_escape_the_h
 
     w.pcm_ring = BrokenRing()
     w.submit_tts("p", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")      # must not raise: the wav2vec thread has to carry on
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")      # must not raise: the wav2vec thread has to carry on
     assert w.tts_pending == 0
     # and a later phrase still goes through
     w.pcm_ring = Ring()
     w.submit_tts("q", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
     assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
 
 
@@ -324,19 +324,57 @@ def test_failures_are_counted_apart_from_barge_in_drops():
     w.barge_in(0.0)                                               # a barge-in drops the queued one on purpose: not a failure
     assert w.tts_failed == 1 and w.tts_pending == 0
     w.submit_tts("c", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: (_ for _ in ()).throw(RuntimeError("encoder")), "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: (_ for _ in ()).throw(RuntimeError("encoder")), "t")
     assert w.tts_failed == 2
     class BrokenRing(Ring):
         def write(self, data, start_ts):
             raise RuntimeError("ring")
     w.pcm_ring = BrokenRing()
     w.submit_tts("d", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
     assert w.tts_failed == 3
     w.pcm_ring = Ring()
     w.submit_tts("e", PCM)
-    phrase, pcm, epoch = w.tts_in_q.get_nowait()
-    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
     assert w.tts_failed == 3 and w.tts_pending == 0               # a good phrase is not a failure
+
+
+def test_a_requests_own_phrases_are_counted_apart_from_everyone_elses():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    mine, other = PhraseTag(), PhraseTag()
+    w.submit_tts("a", PCM, mine)
+    w.submit_tts("b", PCM, other)
+    w.submit_tts("c", PCM, mine)
+    assert (mine.submitted, mine.settled, mine.failed, mine.done) == (2, 0, 0, False)
+    # a's phrase of the other request fails; mine are scheduled
+    items = [w.tts_in_q.get_nowait() for _ in range(3)]
+    for phrase, pcm, epoch, owner in items:
+        if owner is other:
+            w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: (_ for _ in ()).throw(RuntimeError("encoder")), "t")
+        else:
+            w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
+    assert (mine.submitted, mine.settled, mine.failed, mine.done) == (2, 2, 0, True), "the other request's failure is not mine"
+    assert (other.submitted, other.settled, other.failed) == (1, 1, 1)
+
+
+def test_a_barge_in_settles_a_requests_queued_phrases_without_counting_them_failed():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    tag = PhraseTag()
+    w.submit_tts("a", PCM, tag)
+    w.submit_tts("b", PCM, tag)
+    w.barge_in(0.0)
+    assert (tag.submitted, tag.settled, tag.failed, tag.done) == (2, 2, 0, True)
+
+
+def test_a_full_queue_counts_against_the_request_that_was_dropped():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker(maxsize=1)
+    first, second = PhraseTag(), PhraseTag()
+    w.submit_tts("a", PCM, first)
+    w.submit_tts("b", PCM, second)                 # dropped
+    assert (first.failed, second.failed, second.done) == (0, 1, True)

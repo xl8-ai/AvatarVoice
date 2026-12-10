@@ -58,7 +58,46 @@ def test_a_line_goes_where_it_was_said_and_is_dropped_if_the_conversation_was_re
     assert client.generation == 1
 
 
-def test_a_mark_past_the_end_after_trimming_is_clamped(client):
-    mark = (client.generation, 99)
-    client.note_spoken("Hello.", mark)
-    assert client.history == [{"role": "assistant", "content": "Hello."}]
+def test_a_mark_still_points_at_the_same_place_after_the_front_of_the_history_is_trimmed(client):
+    client.history = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}, {"role": "user", "content": "u2"}, {"role": "assistant", "content": "a2"}]
+    mark = client.mark()                                       # after a2 (the history is at its limit of 4)
+    client.history += [{"role": "user", "content": "u3"}, {"role": "assistant", "content": "a3"}]
+    client._trim()                                             # u1 and a1 go: positions by length would now be off by two
+    client.note_spoken("x", mark)
+    assert [m["content"] for m in client.history] == ["u2", "a2 x", "u3", "a3"], "it joined a2, the turn it followed, not a3"
+    assert [m["role"] for m in client.history] == ["user", "assistant", "user", "assistant"]
+
+
+def test_a_line_whose_place_has_been_trimmed_away_is_dropped(client):
+    client.history = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "a1"}]
+    mark = client.mark()
+    for i in range(4):
+        client.history += [{"role": "user", "content": f"u{i + 2}"}, {"role": "assistant", "content": f"a{i + 2}"}]
+        client._trim()
+    client.note_spoken("too old", mark)
+    assert all("too old" not in m["content"] for m in client.history)
+
+
+def test_a_line_asked_for_in_the_middle_of_a_turn_keeps_the_roles_alternating(client):
+    client.history = [{"role": "user", "content": "u1"}]
+    mark = client.mark()                                       # the visitor spoke; the model's reply is still to come
+    client.note_spoken("Scripted.", mark)
+    assert client.history == [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "Scripted."}]
+    # the model's reply arrives later in the same place: a following assistant message is joined, not duplicated
+    client.history = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "model reply"}]
+    client.note_spoken("Said first.", (client.generation, 1))
+    assert client.history[1]["content"] == "Said first. model reply"
+    assert [m["role"] for m in client.history] == ["user", "assistant"]
+
+
+def test_two_lines_asked_for_back_to_back_stay_in_order(client):
+    client.history = [{"role": "user", "content": "u1"}]
+    mark = client.mark()                                       # both /speak calls took the same mark before either was recorded
+    client.note_spoken("First line.", mark)
+    client.note_spoken("Second line.", mark)
+    assert client.history == [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "First line. Second line."}]
+    client.history = [{"role": "user", "content": "u1"}, {"role": "assistant", "content": "Hello."}]
+    mark = client.mark()
+    client.note_spoken("One.", mark)
+    client.note_spoken("Two.", mark)
+    assert client.history[1]["content"] == "Hello. One. Two."

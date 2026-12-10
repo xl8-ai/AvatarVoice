@@ -50,6 +50,7 @@ async def speak_phrase(
     now_fn: Callable[[], float],
     device: str = "cuda",
     worker=None,   # AvatarWorker: if set, delegate wav2vec to worker thread
+    owner=None,    # PhraseTag: counts what this request submitted (see phrase_tag.py)
 ) -> None:
     """Synthesize `phrase` → resample 24k→16k → submit to avatar worker for wav2vec + ring writes."""
     if not _SPEAKABLE.search(phrase):
@@ -67,7 +68,7 @@ async def speak_phrase(
     audio_24k = np.concatenate(chunks)
     audio_16k = resample_24k_to_16k(audio_24k)
     if worker is not None:
-        worker.submit_tts(phrase, audio_16k)
+        worker.submit_tts(phrase, audio_16k, owner)
         log.info(f"phrase={phrase[:60]!r} audio={audio_16k.size/16000:.2f}s  (submitted to worker)")
         return
 
@@ -100,6 +101,7 @@ async def reply_pipeline(
     device: str = "cuda",
     worker=None,
     on_phrase: Callable[[str], None] | None = None,
+    owner=None,
 ) -> None:
     """LLM → TTS → submit audio to avatar worker (wav2vec runs there).
 
@@ -118,7 +120,7 @@ async def reply_pipeline(
         if first_phrase_t is None:
             first_phrase_t = time.perf_counter() - t0
         n_phrases += 1
-        await speak_phrase(phrase, tts, af_model, feat_ring, pcm_ring, now_fn, device, worker=worker)
+        await speak_phrase(phrase, tts, af_model, feat_ring, pcm_ring, now_fn, device, worker=worker, owner=owner)
         if on_phrase is not None and _SPEAKABLE.search(phrase):
             try: on_phrase(phrase)
             except Exception:

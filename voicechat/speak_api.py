@@ -20,6 +20,8 @@ from typing import Any, Callable, Optional, Protocol
 
 from aiohttp import web
 
+from voicechat.phrase_tag import PhraseTag
+
 class SpeakSession(Protocol):
     """What the API needs of a session (server.py's Session has all of it)."""
     id: str
@@ -41,7 +43,7 @@ class SpeakApi:
         get_active: Callable[[], Optional[SpeakSession]],
         get_worker: Callable[[], Any],
         playback_delay: Callable[[Any], float],
-        start_reply: Callable[[Any, str], "asyncio.Task"],
+        start_reply: Callable[[Any, str, Any], "asyncio.Task"],
         on_spoken: Optional[Callable[[str, Any], None]] = None,
         spoken_mark: Optional[Callable[[], Any]] = None,
         environ: Any = os.environ,
@@ -116,13 +118,10 @@ class SpeakApi:
         delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
         return max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
 
-    def _failures(self, worker) -> int:
-        return getattr(worker, "tts_failed", 0) if worker is not None else 0
-
-    def _watch_until_played(self, sess, task, text: str, stops_at_start: int, failed_at_start: int, mark: Any = None) -> None:
-        """Tell `on_spoken` about `text` once it has played to the end: after the reply task finished, the audio reached the rings without a
-        failure, and then for as long as it plays, with no stop, barge-in or change of session in between. A line that was cut is not
-        recorded (nothing, rather than a claim that it was said)."""
+    def _watch_until_played(self, sess, task, text: str, stops_at_start: int, tag, mark: Any = None) -> None:
+        """Tell `on_spoken` about `text` once it has played to the end: after the reply task finished, something was submitted and all of it
+        reached the rings without a failure, and then for as long as it plays, with no stop, barge-in or change of session in between. A line
+        that was cut, or produced no speech, is not recorded (nothing, rather than a claim that it was said)."""
         if self._on_spoken is None:
             return
 
@@ -131,12 +130,13 @@ class SpeakApi:
                 return self._stops.get(sess, 0) == stops_at_start and self._active() is sess
             try:
                 await task
-                worker = self._worker()
-                if worker is not None and not await self._wait_scheduled(worker):
+                if tag.submitted == 0:
+                    return                      # the text produced no speech
+                if not await self._wait_settled(tag):
                     return
-                if self._failures(worker) != failed_at_start or not intact():
+                if tag.failed or not intact():
                     return
-                await asyncio.sleep(self._playing_for(sess, worker))
+                await asyncio.sleep(self._playing_for(sess, self._worker()))
                 if intact():
                     self._on_spoken(text, mark)
             except asyncio.CancelledError:
@@ -160,10 +160,11 @@ class SpeakApi:
             lock = self._locks[sess] = asyncio.Lock()
         return lock
 
-    async def _wait_scheduled(self, worker) -> bool:
-        """Wait until the worker has put everything submitted into the rings (it does so after the reply task returns)."""
+    async def _wait_settled(self, tag) -> bool:
+        """Wait until the worker has dealt with everything this request submitted (it does so after the reply task returns): scheduled into the
+        rings, dropped by a barge-in, or failed. Counted per request, so another request's phrase still in wav2vec does not matter."""
         deadline = time.monotonic() + self._settle_timeout_s
-        while getattr(worker, "tts_pending", 0) > 0:
+        while not tag.done:
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.02)
@@ -225,10 +226,10 @@ class SpeakApi:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
             if self._active() is not sess:
                 return web.json_response({"error": "the session closed or is no longer the one the avatar is showing"}, status=409)
-            failed_at_start = self._failures(self._worker())
-            task = self._start_reply(sess, text)
+            tag = PhraseTag()
+            task = self._start_reply(sess, text, tag)
             sess.reply_task = task
-            self._watch_until_played(sess, task, text, base[0], failed_at_start, self._spoken_mark() if self._spoken_mark else None)
+            self._watch_until_played(sess, task, text, base[0], tag, self._spoken_mark() if self._spoken_mark else None)
             if not wait:
                 return web.json_response({"ok": True, "session_id": sess.id})
             try:
@@ -238,13 +239,16 @@ class SpeakApi:
                     return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
                 raise
             worker = self._worker()
-            settled = await self._wait_scheduled(worker) if worker is not None else True
+            settled = await self._wait_settled(tag)
             # Cut by a stop or a barge-in, or the worker moved to a newer session meanwhile (its queued phrases were dropped, which
-            # also settles the pending count): in both cases the speech did not play.
+            # also settles them): in both cases the speech did not play.
             if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
-            # A phrase that failed (a ring write error, a full queue) is settled too, so "nothing pending" is not "it reached the rings".
-            if self._failures(worker) != failed_at_start:
+            if tag.submitted == 0:
+                # Nothing was handed to the worker (the text has nothing to say, or the voice returned no audio): "nothing pending" is not "scheduled".
+                return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the text produced no speech"}, status=422)
+            # A phrase of this request that failed (a ring write error, a full queue) is settled too, so "nothing pending" is not "it reached the rings".
+            if tag.failed:
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the speech could not be scheduled"}, status=500)
             return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(self._playing_for(sess, worker), 2), "scheduled": settled})
 

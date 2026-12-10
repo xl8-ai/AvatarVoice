@@ -126,10 +126,10 @@ class MLXAvatarWorker(AvatarWorker):
         rings at the generation horizon (same scheduling as the CUDA worker)."""
         while True:
             try:
-                phrase, pcm_16k, epoch = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
-            self._handle_tts_item(phrase, pcm_16k, epoch, lambda pcm, n: np.array(self.pipe.audio_features(pcm, n, normalize=False)[0]), "wav2vec")
+            self._handle_tts_item(phrase, pcm_16k, epoch, owner, lambda pcm, n: np.array(self.pipe.audio_features(pcm, n, normalize=False)[0]), "wav2vec")
 
     def _emit(self, pixels: torch.Tensor, block_start_ts: float):
         self._emit_pixel_block(pixels.unsqueeze(0).float(), block_start_ts)

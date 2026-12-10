@@ -1,0 +1,18 @@
+"""What one request handed to the avatar worker, counted apart from everyone else's. No heavy imports."""
+from __future__ import annotations
+
+
+class PhraseTag:
+    """Passed with each phrase a request submits. The worker counts, per tag, the phrases handed in (`submitted`), the ones it has settled
+    (`settled`: scheduled, dropped by a barge-in, or failed) and the ones that failed (`failed`). A request then knows about its own
+    speech only: not another request's phrase still in wav2vec, and not "nothing pending" when it submitted nothing at all."""
+
+    def __init__(self) -> None:
+        self.submitted = 0
+        self.settled = 0
+        self.failed = 0
+
+    @property
+    def done(self) -> bool:
+        """Everything submitted so far has been settled."""
+        return self.settled >= self.submitted
