@@ -338,6 +338,7 @@ class AvatarWorker(threading.Thread):
                     raise
                 if owner is not None:
                     owner.end_ts = max(owner.end_ts, self.pcm_ring.write_ts)   # where this request's speech ends
+                    owner.start_ts = target_ts if owner.start_ts is None else min(owner.start_ts, target_ts)
                 scheduled = ok = True
         finally:
             # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;

@@ -17,6 +17,9 @@ class PhraseTag:
         # Set by the request when it gives up waiting: phrases of it that are still queued are dropped, not spoken after the client was told
         # "not scheduled" (a retry would then say the line twice).
         self.cancelled = False
+        # Where in the audio ring this request's speech starts (the earliest phrase scheduled), so a request that has to be retracted can cut
+        # exactly what it wrote. None until something has been scheduled.
+        self.start_ts: float | None = None
 
     @property
     def done(self) -> bool:

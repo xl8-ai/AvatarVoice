@@ -219,6 +219,18 @@ def test_a_phrase_of_a_request_that_gave_up_waiting_is_dropped_and_settled_not_s
     assert w.pcm_ring.writes == [] and tag.settled == 1 and tag.failed == 0
 
 
+def test_the_tag_remembers_where_its_speech_starts():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 5.0)
+    tag = PhraseTag()
+    assert tag.start_ts is None
+    w.submit_tts("a", PCM, tag)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    assert tag.start_ts == w.pcm_ring.writes[0][0]
+
+
 def test_a_new_session_starts_with_no_fade_left_over_from_the_previous_avatar():
     w = make_worker()
     w._reanchor_fade_remaining = 20

@@ -78,6 +78,8 @@ class Rig:
                     tag.submitted += self.phrases
                     if self.end_ts is not None:
                         tag.end_ts = self.end_ts
+                    if getattr(self, 'start_ts', None) is not None:
+                        tag.start_ts = self.start_ts
                     if not self.hold:
                         tag.settled += self.phrases
                     if self.fail:
@@ -516,6 +518,30 @@ def test_a_stop_that_lands_while_an_interrupting_speak_waits_for_the_lock_still_
     status, out = with_client(rig, body)
     assert status == 200 and out["interrupted"] is True
     assert "again" not in rig.spoken, "the line that arrived before the stop was not started"
+
+
+def test_a_request_answered_not_scheduled_cuts_what_it_had_already_written_into_the_rings():
+    # timeout: part of the speech reached the rings (start_ts is set), the rest never settled
+    rig = Rig(settle_timeout_s=0.1)
+    rig.hold = True
+    rig.start_ts = 12.5
+
+    async def body(c):
+        r = await post(c, "/speak", {"text": "hello", "wait": True})
+        return r.status
+    assert with_client(rig, body) == 504
+    assert rig.worker.cuts == [12.5], "the part already written is cut, so it is not heard after 'not scheduled'"
+
+    # a phrase failed: same
+    rig2 = Rig()
+    rig2.fail = True
+    rig2.start_ts = 7.0
+
+    async def body2(c):
+        r = await post(c, "/speak", {"text": "hello", "wait": True})
+        return r.status
+    assert with_client(rig2, body2) == 500
+    assert rig2.worker.cuts == [7.0]
 
 
 def test_a_line_is_recorded_for_the_model_only_after_it_has_played_to_the_end():

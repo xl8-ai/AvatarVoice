@@ -157,6 +157,14 @@ class SpeakApi:
         self._background.add(t)
         t.add_done_callback(self._background.discard)
 
+    def _retract(self, tag) -> None:
+        """Take back a request that is being answered 'not scheduled': its phrases still queued are dropped, and what it already wrote into the
+        rings is cut, so the client is not told the line was not scheduled while part of it is heard (and a retry says it twice)."""
+        tag.cancelled = True
+        worker = self._worker()
+        if worker is not None and tag.start_ts is not None:
+            worker.barge_in(tag.start_ts)
+
     def _cut_playback(self, sess) -> None:
         worker = self._worker()
         if worker is not None:
@@ -258,7 +266,7 @@ class SpeakApi:
             if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
             if not settled:
-                tag.cancelled = True   # what is still queued for this request is dropped, so it is not spoken after "not scheduled" was answered
+                self._retract(tag)   # nothing of it is spoken after "not scheduled" was answered
                 # The worker did not deal with this request's phrases in time: it is not "queued", whatever the caller reads from `ok`.
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "timed out waiting for the speech to be scheduled"}, status=504)
             if tag.submitted == 0:
@@ -266,6 +274,7 @@ class SpeakApi:
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the text produced no speech"}, status=422)
             # A phrase of this request that failed (a ring write error, a full queue) is settled too, so "nothing pending" is not "it reached the rings".
             if tag.failed:
+                self._retract(tag)   # a part that did reach the rings is taken back too
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the speech could not be scheduled"}, status=500)
             return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(self._playing_for(sess, worker, tag), 2), "scheduled": settled})
 
