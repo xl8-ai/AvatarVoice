@@ -259,3 +259,6 @@ def test_the_preload_file_skips_blank_lines_and_a_missing_file_is_a_warning(tmp_
     with caplog.at_level("WARNING"):
         assert read_phrases(str(tmp_path / "missing.txt")) == []
     assert "cannot read AF_TTS_PRELOAD_FILE" in caplog.text
+    bad = tmp_path / "latin1.txt"
+    bad.write_bytes("caf\xe9\n".encode("latin-1"))   # not UTF-8: a startup hook must not die on it
+    assert read_phrases(str(bad)) == []

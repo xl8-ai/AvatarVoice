@@ -55,7 +55,7 @@ def read_phrases(path: str) -> list:
     try:
         with open(path, encoding="utf-8") as f:
             return [line.strip() for line in f if line.strip()]
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:   # a file that is not UTF-8 raises ValueError, not OSError
         log.warning(f"cannot read AF_TTS_PRELOAD_FILE {path!r}: {e}")
         return []
 
