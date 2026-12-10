@@ -702,6 +702,7 @@ def test_a_waited_speak_the_worker_does_not_settle_in_time_is_a_timeout_not_a_su
         return r.status, await r.json()
     status, out = with_client(rig, body)
     assert status == 504 and out["ok"] is False and out["scheduled"] is False and "timed out" in out["error"]
+    assert rig.tags and all(t.cancelled for t in rig.tags), "what is still queued for a request that gave up must not be spoken afterwards"
 
 
 def test_a_failure_while_recording_is_logged_and_cancelling_the_watcher_is_not_swallowed(caplog):

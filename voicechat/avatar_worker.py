@@ -182,6 +182,10 @@ class AvatarWorker(threading.Thread):
                 # The previous session's horizon is on the previous clock: until the new loop publishes its own, phrases are
                 # scheduled from the new session's playhead, not from a time far ahead of it.
                 self.gen_horizon = self.playhead()
+                # Nothing of the previous avatar is blended into the new session's first frames.
+                self._reanchor_fade_remaining = 0
+                self._fade_anchor = None
+                self._last_emitted_frame = None
                 self._drop_inflight_tts_locked()
             self.out_q = out_q
             # Optional: called from this thread each time a reanchor fires,
@@ -318,6 +322,10 @@ class AvatarWorker(threading.Thread):
                 if epoch != self._tts_epoch:
                     log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
                     ok = True   # dropped on purpose: not a failure
+                    return
+                if owner is not None and owner.cancelled:
+                    log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (its request gave up waiting)")
+                    ok = True
                     return
                 horizon = self._schedule_floor()
                 target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
@@ -936,15 +944,18 @@ class AvatarWorker(threading.Thread):
                     # held constant through all REANCHOR_FADE_FRAMES frames
                     # of the blend so the crossfade is a clean 1→0 mix
                     # rather than a recursive one that produces ghosting.
-                    if self._last_emitted_frame is not None:
-                        self._fade_anchor = self._last_emitted_frame.copy()
-                    self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
-                    log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
-                             f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
-                    if self.on_reanchor is not None:
-                        try: self.on_reanchor()
-                        except Exception:
-                            log.exception("on_reanchor callback failed")
+                    # Only for the session this loop belongs to: when a new session has replaced it, this iteration is the last of the
+                    # old one, and a fade armed now would blend the old avatar into the new session's first frames.
+                    if not self._session_over():
+                        if self._last_emitted_frame is not None:
+                            self._fade_anchor = self._last_emitted_frame.copy()
+                        self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+                        log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
+                                 f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
+                        if self.on_reanchor is not None:
+                            try: self.on_reanchor()
+                            except Exception:
+                                log.exception("on_reanchor callback failed")
                     blocks_since_reanchor = 0
                 else:
                     # Normal steady block: 12 frames audio context + current.
@@ -1012,7 +1023,8 @@ class AvatarWorker(threading.Thread):
             # If we got ahead of wall-clock, sleep so the queue doesn't buffer
             # "future" frames (would make audio playback trail further behind).
             lead = next_block_ts - self.now()
-            if lead > 0.0:
+            # Not for a session that has been replaced: its pacing is against the old clock, and the new loop is waiting to start.
+            if lead > 0.0 and not self._session_over():
                 time.sleep(min(lead, 0.4))
             # Wav2vec now runs on a dedicated thread + side CUDA stream, so
             # no draining is needed here. See _wav2vec_loop.

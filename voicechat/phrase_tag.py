@@ -14,6 +14,9 @@ class PhraseTag:
         # Where in the audio ring this request's speech ends (set by the worker as it schedules each phrase): how long THIS line plays,
         # whatever a later /speak adds after it. 0 until something has been scheduled.
         self.end_ts = 0.0
+        # Set by the request when it gives up waiting: phrases of it that are still queued are dropped, not spoken after the client was told
+        # "not scheduled" (a retry would then say the line twice).
+        self.cancelled = False
 
     @property
     def done(self) -> bool:

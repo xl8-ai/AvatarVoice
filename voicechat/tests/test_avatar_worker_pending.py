@@ -207,6 +207,27 @@ def test_speech_right_after_a_session_attaches_is_not_scheduled_behind_playback(
     assert start_ts >= 14.0, "the start of the line would never be played"
 
 
+def test_a_phrase_of_a_request_that_gave_up_waiting_is_dropped_and_settled_not_spoken():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    tag = PhraseTag()
+    w.submit_tts("late", PCM, tag)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    tag.cancelled = True                            # the /speak answered 504 'not scheduled'
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    assert w.pcm_ring.writes == [] and tag.settled == 1 and tag.failed == 0
+
+
+def test_a_new_session_starts_with_no_fade_left_over_from_the_previous_avatar():
+    w = make_worker()
+    w._reanchor_fade_remaining = 20
+    w._fade_anchor = object()
+    w._last_emitted_frame = object()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    assert (w._reanchor_fade_remaining, w._fade_anchor, w._last_emitted_frame) == (0, None, None)
+
+
 def test_a_phrase_submitted_after_a_session_change_is_scheduled_even_if_the_consumer_was_already_waiting():
     # The wav2vec thread blocks on the queue; the epoch moves on while it waits (a new session attaches); the next phrase must not
     # be dropped as if it belonged to the old epoch: it is stamped with the epoch it was submitted in.

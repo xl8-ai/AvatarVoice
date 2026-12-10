@@ -258,6 +258,7 @@ class SpeakApi:
             if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
             if not settled:
+                tag.cancelled = True   # what is still queued for this request is dropped, so it is not spoken after "not scheduled" was answered
                 # The worker did not deal with this request's phrases in time: it is not "queued", whatever the caller reads from `ok`.
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "timed out waiting for the speech to be scheduled"}, status=504)
             if tag.submitted == 0:

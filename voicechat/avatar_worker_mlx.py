@@ -217,7 +217,7 @@ class MLXAvatarWorker(AvatarWorker):
             else:
                 self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
             lead = next_block_ts - self.now()
-            if lead > 0.0:
+            if lead > 0.0 and not self._session_over():
                 time.sleep(min(lead, 0.4))
 
             if (gen_t // block) % 10 == 0:
