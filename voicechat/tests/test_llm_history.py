@@ -166,3 +166,34 @@ def test_a_real_turn_trims_the_front_of_the_history_and_a_mark_from_before_it_is
     assert all("gone" not in m["content"] for m in client.history), "a place that has been trimmed away is dropped"
     assert client.mark() == (client.generation, 4), "marks keep counting from the start of the conversation after the trim"
     assert after_first == (client.generation, 2)
+
+
+def test_a_reply_that_finishes_after_the_conversation_was_reset_is_not_added_to_the_new_one(client):
+    import asyncio
+
+    class Resp:
+        status_code = 200
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"old reply"}}]}'
+            client.reset()                      # a new session begins while the old reply is still being read
+            yield "data: [DONE]"
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    client._client.stream = lambda *a, **k: Resp()
+
+    async def turn():
+        async for _ in client.stream("hello"):
+            pass
+
+    asyncio.run(turn())
+    assert client.history == [], "the old turn is not in the fresh conversation"
+
+    class Fine(Resp):
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"fine"}}]}'
+            yield "data: [DONE]"
+
+    client._client.stream = lambda *a, **k: Fine()
+    asyncio.run(turn())
+    assert [m["content"] for m in client.history] == ["hello", "fine"], "an ordinary turn afterwards is recorded"

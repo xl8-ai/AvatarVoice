@@ -114,7 +114,9 @@ class VLLMClient:
         await self._client.aclose()
 
     async def stream(self, user_text: str) -> AsyncIterator[str]:
-        """Yield text fragments as they arrive from vLLM. Also records the turn in history."""
+        """Yield text fragments as they arrive from vLLM. Also records the turn in history, unless the conversation was reset while it ran
+        (a new session began): a reply that finishes after that belongs to the old conversation and must not be added to the fresh one."""
+        generation = self.generation
         messages = [{"role": "system", "content": self.system_prompt}] + self.history + [
             {"role": "user", "content": user_text}
         ]
@@ -152,6 +154,9 @@ class VLLMClient:
         log.info(f"llm: TTFT={first_t*1000 if first_t else -1:.0f}ms total={dt*1000:.0f}ms "
                  f"chars={len(text)}  reply={text[:120]!r}")
         # Record in history
+        if generation != self.generation:
+            log.info("llm: the conversation was reset while this reply ran; the turn is not recorded")
+            return
         self.history.append({"role": "user", "content": user_text})
         self.history.append({"role": "assistant", "content": text})
         self._trim()
