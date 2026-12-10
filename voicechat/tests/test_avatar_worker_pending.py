@@ -401,17 +401,60 @@ def test_the_end_of_a_requests_speech_is_recorded_as_it_is_scheduled():
     assert tag.end_ts == pytest.approx(w.pcm_ring.write_ts) and tag.end_ts > 0
 
 
-def test_the_epoch_moves_only_after_the_new_sessions_rings_are_in_place():
+def test_the_epoch_moves_together_with_the_new_sessions_rings_not_before_them():
     w = make_worker()
     new_pcm = Ring()
     seen = {}
-    real = w._drop_inflight_tts
+    real = w._drop_inflight_tts_locked
 
     def spy():
         seen["rings_replaced_first"] = w.pcm_ring is new_pcm
         seen["gen_moved_first"] = w._session_gen == 1
         real()
 
-    w._drop_inflight_tts = spy
+    w._drop_inflight_tts_locked = spy
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
     assert seen == {"rings_replaced_first": True, "gen_moved_first": True}
+
+
+def test_a_phrase_that_fails_after_its_features_were_written_takes_them_back():
+    w = make_worker()
+
+    class BrokenPcm(Ring):
+        def write(self, data, start_ts):
+            raise RuntimeError("pcm write failed")
+
+    w.pcm_ring = BrokenPcm()
+    w.submit_tts("p", PCM)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
+    assert len(w.af_ring.writes) == 1, "the features were written first"
+    assert w.af_ring.cuts == [w.af_ring.writes[0][0]], "and taken back at the place they were written"
+    assert w.tts_pending == 0 and w.tts_failed == 1
+
+
+def test_a_phrase_cannot_be_written_onto_a_session_that_started_while_it_was_in_wav2vec():
+    import threading
+    w = make_worker()
+    old_pcm = w.pcm_ring
+    new_pcm = Ring()
+    w.submit_tts("old", PCM)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()      # the old session's phrase is in wav2vec (stamped with the old epoch)
+    # hold the scheduling lock as `_schedule_phrase` would while it checks and writes, and start the new session meanwhile
+    started = threading.Event()
+    done = threading.Event()
+
+    def start():
+        started.set()
+        w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
+        done.set()
+
+    with w._sched_lock:
+        t = threading.Thread(target=start)
+        t.start()
+        started.wait(1)
+        assert not done.wait(0.1), "the new session's rings do not arrive while a phrase is being checked and written"
+    t.join(2)
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    assert new_pcm.writes == [] and old_pcm.writes == [], "the old phrase was dropped: not written onto the new session's rings"
+    assert w.tts_pending == 0

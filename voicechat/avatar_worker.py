@@ -166,9 +166,14 @@ class AvatarWorker(threading.Thread):
             # First of all: from here on, a loop (or an emitter) still running for the previous session sees that its session is
             # over, before any of the session's state is replaced under it.
             self._session_gen += 1
-            self.uv_ring = uv_ring
-            self.af_ring = af_ring
-            self.pcm_ring = pcm_ring
+            # The new rings and the new epoch arrive together, under the lock `_schedule_phrase` checks and writes under: a phrase that
+            # finished wav2vec for the old session either wrote to the old rings before this, or sees the new epoch and is dropped. It can
+            # never be written onto the new session's rings.
+            with self._sched_lock:
+                self.uv_ring = uv_ring
+                self.af_ring = af_ring
+                self.pcm_ring = pcm_ring
+                self._drop_inflight_tts_locked()
             self.out_q = out_q
             self.now = now_fn
             # Optional: logical video playhead. If set, TTS is scheduled near
@@ -184,17 +189,6 @@ class AvatarWorker(threading.Thread):
             # Fast-rise (~2 blocks) to recover quickly from a spike; slow-decay
             # (~15 blocks) so we don't shrink the buffer before the spike passes.
             self.block_time_ewma = 0.3
-            # Drain any stale tts items from a previous session
-            try:
-                while True:
-                    item = self.tts_in_q.get_nowait()
-                    self._tts_settled(owner=item[3])
-            except queue.Empty:
-                pass
-            # Only now that the new session's rings are in place: a phrase submitted from here on is stamped with the new epoch and belongs
-            # to the new session; one submitted earlier (stamped with the old epoch) is dropped when it finishes. (Bumping before replacing
-            # the rings would let a phrase stamped "new" be scheduled onto the old rings, or the new ones, depending on timing.)
-            self._drop_inflight_tts()
             self._session_end.clear()
             self._session_ready.set()
 
@@ -222,17 +216,20 @@ class AvatarWorker(threading.Thread):
             # A failure writing the rings must not end the wav2vec thread (no later phrase would be voiced) or the session loop.
             log.exception(f"[{tag}] scheduling the phrase failed")
 
+    def _drop_inflight_tts_locked(self) -> None:
+        """With `_sched_lock` held: a new epoch (phrases still in wav2vec are dropped when they finish, not written onto the next session's
+        rings), and phrases still queued are dropped now and settled, not left pending for a loop that may never run again."""
+        self._tts_epoch += 1
+        while True:
+            try:
+                item = self.tts_in_q.get_nowait()
+            except queue.Empty:
+                break
+            self._tts_settled(owner=item[3])
+
     def _drop_inflight_tts(self) -> None:
-        """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's
-        rings; and phrases still queued are dropped now and settled (not left pending until the next session loop drains them)."""
         with self._sched_lock:
-            self._tts_epoch += 1
-            while True:
-                try:
-                    item = self.tts_in_q.get_nowait()
-                except queue.Empty:
-                    break
-                self._tts_settled(owner=item[3])
+            self._drop_inflight_tts_locked()
 
     def submit_tts(self, phrase: str, pcm_16k: np.ndarray, owner=None) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
@@ -306,7 +303,12 @@ class AvatarWorker(threading.Thread):
                 horizon = getattr(self, "gen_horizon", self.playhead())
                 target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
                 self.af_ring.write(feats_np, start_ts=target_ts)
-                self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+                try:
+                    self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+                except Exception:
+                    # Features without their audio would leave the face moving to nothing and push the next phrase's start later: take them back.
+                    self.af_ring.truncate_at(target_ts)
+                    raise
                 if owner is not None:
                     owner.end_ts = max(owner.end_ts, self.pcm_ring.write_ts)   # where this request's speech ends
                 scheduled = ok = True
