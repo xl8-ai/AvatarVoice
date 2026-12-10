@@ -2,6 +2,7 @@ import asyncio
 import base64
 import struct
 import numpy as np
+import pytest
 
 from voicechat.tts_google import GoogleTTS, language_of, pcm_from_wav
 
@@ -130,17 +131,37 @@ def test_chirp_voice_swap_keeps_the_language_and_changes_the_speaker():
     assert chirp_voice_for(None, "male") is None and chirp_voice_for("", "female") is None
 
 
-def test_make_tts_picks_the_backend_from_the_environment(monkeypatch):
+@pytest.fixture()
+def tts_module_with_a_fake_model(monkeypatch):
+    """`voicechat.tts` imported fresh against a stand-in for the bundled model, and put back as it was (absent, or the real one) afterwards, whatever
+    the test order: nothing bound to the stand-in stays cached for later tests."""
+    import importlib
     import sys
     import types
 
+    import voicechat
+
+    saved = sys.modules.pop("voicechat.tts", None)
+    had_attr = hasattr(voicechat, "tts")
+    saved_attr = getattr(voicechat, "tts", None)
     monkeypatch.setitem(sys.modules, "ptts", types.ModuleType("ptts"))   # the bundled model is not needed to choose
-    monkeypatch.delitem(sys.modules, "voicechat.tts", raising=False)     # so the module bound to the fake is not left cached for later tests
-    from voicechat import tts as tts_module
+    try:
+        yield importlib.import_module("voicechat.tts")
+    finally:
+        sys.modules.pop("voicechat.tts", None)
+        if saved is not None:
+            sys.modules["voicechat.tts"] = saved
+        if had_attr:
+            voicechat.tts = saved_attr
+        elif hasattr(voicechat, "tts"):
+            delattr(voicechat, "tts")
+
+
+def test_make_tts_picks_the_backend_from_the_environment(monkeypatch, tts_module_with_a_fake_model):
+    tts_module = tts_module_with_a_fake_model
 
     class FakePhonon:
         pass
-
     monkeypatch.setattr(tts_module, "PhononTTS", FakePhonon)
     monkeypatch.delenv("AF_TTS_BACKEND", raising=False)
     assert isinstance(tts_module.make_tts(), FakePhonon)

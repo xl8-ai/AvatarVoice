@@ -2,6 +2,8 @@
 import asyncio
 import queue
 
+import pytest
+
 from voicechat.prewarm import prewarm_once, start_prewarm, stop_prewarm
 
 
@@ -108,3 +110,26 @@ def test_start_prewarm_does_nothing_when_off_or_without_a_worker_and_stop_with_n
         app["prewarm"].cancel()
         await asyncio.gather(app["prewarm"], return_exceptions=True)
     asyncio.run(go())
+
+
+def test_a_failure_while_the_prewarm_runs_still_gives_the_worker_back():
+    class Boom(FakeWorker):
+        def submit_tts(self, phrase, pcm):
+            super().submit_tts(phrase, pcm)
+            raise RuntimeError("tts queue broke")
+
+    w, s = Boom(), FakeSession()
+    with pytest.raises(RuntimeError):
+        asyncio.run(prewarm_once(w, lambda: s, {}, frames_wanted=5))
+    assert w.events == ["start", "tts:warm-up", "end"], "ended exactly once, after the failure"
+
+
+def test_a_session_that_cannot_start_leaves_the_worker_untouched():
+    class NoStart(FakeWorker):
+        def start_session(self, **kw):
+            raise RuntimeError("no rings")
+
+    w, s = NoStart(), FakeSession()
+    with pytest.raises(RuntimeError):
+        asyncio.run(prewarm_once(w, lambda: s, {}, frames_wanted=5))
+    assert w.events == [], "nothing was started, so nothing is ended"
