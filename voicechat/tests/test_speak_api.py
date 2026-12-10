@@ -440,3 +440,20 @@ def test_a_voice_turn_whose_session_stopped_being_active_while_it_waited_starts_
         await sess.reply_task
         assert rig.spoken == ["earlier", "now"]
     asyncio.run(go())
+
+
+def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_session_meanwhile():
+    rig = Rig(sessions=("s1",), active="s1")
+    rig.worker.tts_pending = 1
+
+    async def body(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
+        await asyncio.sleep(0.05)
+        # a newer /offer: the worker is on another session, its queued phrases were dropped and the pending count settled
+        rig.sessions["s2"] = FakeSession("s2")
+        rig.active = "s2"
+        rig.worker.tts_pending = 0
+        r = await first
+        return await r.json()
+    out = with_client(rig, body)
+    assert out["interrupted"] is True and out["playing_for_s"] == 0.0

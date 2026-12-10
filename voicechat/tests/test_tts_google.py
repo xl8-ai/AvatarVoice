@@ -187,3 +187,12 @@ def test_an_empty_answer_is_not_cached_so_the_next_request_asks_again():
     sizes = asyncio.run(run())
     assert sizes[0] == 0 and sizes[1] > 0 and sizes[2] == sizes[1]
     assert calls == ["I see.", "I see."]
+
+
+def test_after_an_avatar_switch_only_the_right_kind_of_voice_is_changed():
+    from voicechat.tts_google import voice_after_avatar_switch as f
+
+    assert f(True, "ko-KR-Chirp3-HD-Aoede", "male", "Miles", "Harper") == "ko-KR-Chirp3-HD-Charon"     # Chirp: same language, other speaker
+    assert f(True, "en-US-Neural2-F", "male", "Miles", "Harper") is None                              # another Google voice: kept, not replaced by a Phonon name
+    assert f(False, "Harper", "male", "Miles", "Harper") == "Miles"                                   # the bundled model: its default for the gender
+    assert f(False, None, "female", "Miles", "Harper") == "Harper"

@@ -38,6 +38,18 @@ def chirp_voice_for(voice, gender: str) -> str | None:
     return f"{head}-{'Charon' if gender == 'male' else 'Aoede'}"
 
 
+def voice_after_avatar_switch(is_google: bool, current, gender: str, phonon_male: str, phonon_female: str) -> str | None:
+    """The voice to use after the avatar changes to one of `gender`, or None to keep the current one.
+    A Chirp voice keeps its language and swaps the speaker; any other Google voice (Neural2, ...) is kept as it is, since the
+    Phonon names mean nothing to Google; the bundled Phonon model gets its default for the gender."""
+    swapped = chirp_voice_for(current, gender)
+    if swapped:
+        return swapped
+    if is_google:
+        return None
+    return phonon_male if gender == "male" else phonon_female
+
+
 def pcm_from_wav(data: bytes) -> np.ndarray:
     """Float32 samples from a LINEAR16 response (Google prepends a WAV header)."""
     if data[:4] == b"RIFF":

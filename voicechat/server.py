@@ -60,7 +60,7 @@ from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
 from voicechat.ice import add_public_candidates
-from voicechat.tts_google import chirp_voice_for
+from voicechat.tts_google import GoogleTTS, voice_after_avatar_switch
 from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
@@ -886,10 +886,10 @@ async def set_avatar(request):
     LLM.reset()   # fresh conversation with the new persona
     # Match TTS voice to gender so the avatar sounds plausible.
     if TTS is not None:
-        # Google voices keep their language (only the speaker changes); otherwise the Phonon default for the gender.
-        voice = chirp_voice_for(getattr(TTS, "voice", None), gender) or (
-            PhononTTS.DEFAULT_VOICE_MALE if gender == "male" else PhononTTS.DEFAULT_VOICE_FEMALE)
-        TTS.set_voice(voice)
+        voice = voice_after_avatar_switch(isinstance(TTS, GoogleTTS), getattr(TTS, "voice", None), gender,
+                                          PhononTTS.DEFAULT_VOICE_MALE, PhononTTS.DEFAULT_VOICE_FEMALE)
+        if voice:
+            TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
                       "name": display_name, "gender": gender}
     log.info(f"switched to avatar id={entry['id']} name={display_name!r} gender={gender}")

@@ -189,7 +189,9 @@ class SpeakApi:
                 raise
             worker = self._worker()
             settled = await self._wait_scheduled(worker) if worker is not None else True
-            if stopped():
+            # Cut by a stop or a barge-in, or the worker moved to a newer session meanwhile (its queued phrases were dropped, which
+            # also settles the pending count): in both cases the speech did not play.
+            if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
             delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
             playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
