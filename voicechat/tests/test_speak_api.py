@@ -472,6 +472,24 @@ def test_a_voice_turn_whose_session_stopped_being_active_while_it_waited_starts_
     asyncio.run(go())
 
 
+def test_a_voice_turn_that_is_cut_while_it_waits_for_the_lock_is_not_started_late():
+    async def go():
+        rig = Rig(reply_s=0.05)
+        sess = rig.sessions["s1"]
+        sess.reply_task = rig._start(sess, "long speak")          # holds the lock's turn: the voice turn has to wait for it
+        await asyncio.sleep(0)
+        waiting = asyncio.ensure_future(rig.api.run_reply(sess, lambda: rig._start(sess, "stale voice turn")))
+        await asyncio.sleep(0.01)
+        rig.api.note_stop(sess)                                    # the visitor starts speaking again (the voice turn has no task yet to cancel)
+        assert await waiting is False
+        assert "stale voice turn" not in rig.spoken
+        # a turn asked for after that cut is not affected by it
+        assert await rig.api.run_reply(sess, lambda: rig._start(sess, "fresh voice turn")) is True
+        await sess.reply_task
+        assert rig.spoken[-1] == "fresh voice turn"
+    asyncio.run(go())
+
+
 def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_session_meanwhile():
     rig = Rig(sessions=("s1",), active="s1")
     rig.hold = True
