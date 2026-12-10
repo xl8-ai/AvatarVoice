@@ -173,17 +173,17 @@ class AvatarWorker(threading.Thread):
                 self.uv_ring = uv_ring
                 self.af_ring = af_ring
                 self.pcm_ring = pcm_ring
+                # The clocks are swapped with the rings: `_schedule_phrase` reads the rings, the horizon and the playhead under this lock, so
+                # it never sees the new rings with the old session's clock.
+                self.now = now_fn
+                # Optional: logical video playhead. If set, TTS is scheduled near this cursor (what's actually playing), not wall-clock, so
+                # responses don't drift multi-second behind when generation can't quite hit realtime.
+                self.playhead = playhead_fn if playhead_fn is not None else now_fn
                 # The previous session's horizon is on the previous clock: until the new loop publishes its own, phrases are
                 # scheduled from the new session's playhead, not from a time far ahead of it.
-                self.gen_horizon = (playhead_fn if playhead_fn is not None else now_fn)()
+                self.gen_horizon = self.playhead()
                 self._drop_inflight_tts_locked()
             self.out_q = out_q
-            self.now = now_fn
-            # Optional: logical video playhead. If set, TTS is scheduled near
-            # this cursor (what's actually playing), not wall-clock — so
-            # responses don't drift multi-second behind when generation can't
-            # quite hit realtime.
-            self.playhead = playhead_fn if playhead_fn is not None else now_fn
             # Optional: called from this thread each time a reanchor fires,
             # so the Session can forward a UI log event to the browser.
             self.on_reanchor = on_reanchor

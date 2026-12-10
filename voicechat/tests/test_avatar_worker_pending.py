@@ -181,6 +181,22 @@ def test_a_finishing_old_loop_cannot_publish_its_clock_or_release_on_the_new_ses
     assert w.gen_horizon == 3.0
 
 
+def test_the_clocks_are_swapped_with_the_rings_under_the_scheduling_lock():
+    w = make_worker()
+    new_now, new_playhead = (lambda: 3.0), (lambda: 2.5)
+    seen = {}
+
+    class Lock:
+        def __enter__(self): return self
+        def __exit__(self, *a):
+            seen["playhead"] = getattr(w, "playhead", None) is new_playhead
+            seen["now"] = getattr(w, "now", None) is new_now
+            seen["rings"] = w.pcm_ring is not None
+    w._sched_lock = Lock()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=new_now, playhead_fn=new_playhead)
+    assert seen == {"playhead": True, "now": True, "rings": True}, "a phrase scheduling under the lock could see the new rings with the old clock"
+
+
 def test_speech_right_after_a_session_attaches_is_not_scheduled_behind_playback():
     w = make_worker()
     clock = {"t": 10.0}
