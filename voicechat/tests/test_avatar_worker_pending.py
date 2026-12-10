@@ -50,6 +50,9 @@ class Ring:
     def truncate_at(self, ts):
         self.cuts.append(ts)
 
+    def release_before(self, ts):
+        pass
+
 
 def make_worker(maxsize=32, cls=None):
     w = object.__new__(cls or _AW)
@@ -160,6 +163,22 @@ def test_a_loop_that_began_before_a_new_session_took_over_is_over():
     assert w._session_over() is False
     w.end_session()
     assert w._session_over() is True
+
+
+def test_a_finishing_old_loop_cannot_publish_its_clock_or_release_on_the_new_session():
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 100.0)
+    w._loop_gen = w._session_gen                    # the loop of the first session
+    w._publish_progress(105.0)
+    assert w.gen_horizon == 105.0
+    new_clock = {"t": 2.0}
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: new_clock["t"])
+    assert w.gen_horizon == 2.0, "the new session starts from its own playhead, not the old session's horizon"
+    w._publish_progress(110.0)                      # the old loop finishes its iteration
+    assert w.gen_horizon == 2.0, "the old loop's horizon is on the old clock and is ignored"
+    w._loop_gen = w._session_gen                    # the new loop attaches
+    w._publish_progress(3.0)
+    assert w.gen_horizon == 3.0
 
 
 def test_a_phrase_submitted_after_a_session_change_is_scheduled_even_if_the_consumer_was_already_waiting():

@@ -156,7 +156,7 @@ class MLXAvatarWorker(AvatarWorker):
         gen_t = clip
         next_block_ts = max(prime_start + clip / 25.0, self.now())
         start_pos = gen_t - 2
-        self.gen_horizon = next_block_ts
+        self._publish_progress(next_block_ts)
         REANCHOR_EVERY = 112   # ~45 s
         MAX_DEFER = 162        # ~65 s hard cap
         blocks_since_reanchor = 0
@@ -211,8 +211,7 @@ class MLXAvatarWorker(AvatarWorker):
                 gen_t += block
 
             next_block_ts = max(block_end_ts, self.now())
-            self.gen_horizon = next_block_ts
-            self._release_played()
+            self._publish_progress(next_block_ts)
             if compute_time > self.block_time_ewma:
                 self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
             else:

@@ -173,6 +173,9 @@ class AvatarWorker(threading.Thread):
                 self.uv_ring = uv_ring
                 self.af_ring = af_ring
                 self.pcm_ring = pcm_ring
+                # The previous session's horizon is on the previous clock: until the new loop publishes its own, phrases are
+                # scheduled from the new session's playhead, not from a time far ahead of it.
+                self.gen_horizon = (playhead_fn if playhead_fn is not None else now_fn)()
                 self._drop_inflight_tts_locked()
             self.out_q = out_q
             self.now = now_fn
@@ -279,6 +282,16 @@ class AvatarWorker(threading.Thread):
     # Audio + features kept behind the session clock. Playback reads ≤ ~1 s behind
     # it (playback delay + lip-sync offset), the worker's windows are ahead of it.
     RELEASE_MARGIN_S = 10.0
+
+    def _publish_progress(self, next_block_ts: float) -> None:
+        """Publish where the next block will be generated and free what has played, unless this loop's session has been replaced. The
+        check and the writes happen under the lock `start_session` swaps the rings (and resets the horizon) under, so a loop that is
+        still finishing an iteration cannot put the old clock's horizon, or release, onto the new session."""
+        with self._sched_lock:
+            if self._session_over():
+                return
+            self.gen_horizon = next_block_ts
+            self._release_played()
 
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""
@@ -824,6 +837,7 @@ class AvatarWorker(threading.Thread):
         gen_t = num_frames_for_clip   # frame counter (logical, not clamped yet)
         next_block_ts = max(prime_start + num_frames_for_clip / 25.0, self.now())
         start_pos = gen_t - 2
+        self._publish_progress(next_block_ts)   # phrases scheduled before the first block ends target this session's timeline
         # Periodic KV reanchor: without it, the model keeps feeding its own
         # output back in and quality drifts after ~60 s. Every N steady
         # blocks we zero the KV cache and run a fresh primer (silently, no
@@ -980,8 +994,7 @@ class AvatarWorker(threading.Thread):
             # Publish the logical ts of the NEXT block to be generated so
             # TTS scheduling targets a block whose avatar frames haven't been
             # produced yet.
-            self.gen_horizon = next_block_ts
-            self._release_played()
+            self._publish_progress(next_block_ts)
             # Measure compute time BEFORE pacing sleep for the EWMA — the
             # delay knob wants to know how long the model actually takes,
             # not how long we spent idle keeping pace.
