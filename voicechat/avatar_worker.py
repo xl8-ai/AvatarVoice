@@ -757,19 +757,21 @@ class AvatarWorker(threading.Thread):
         # of this block must not land on it.
         q = self._loop_q if self._loop_q is not None else self.out_q
         for i, frame in enumerate(vid):
-            if self._session_over():
-                return
-            if (self._reanchor_fade_remaining > 0
-                    and self._fade_anchor is not None
-                    and self._fade_anchor.shape == frame.shape):
-                alpha = self._reanchor_fade_remaining / self.REANCHOR_FADE_FRAMES
-                frame = (alpha * self._fade_anchor.astype(np.float32)
-                         + (1.0 - alpha) * frame.astype(np.float32)
-                         ).clip(0, 255).astype(np.uint8)
-                self._reanchor_fade_remaining -= 1
-                if self._reanchor_fade_remaining == 0:
-                    self._fade_anchor = None   # release
-            self._last_emitted_frame = frame
+            # Checking the session and touching the fade state are one critical section with `start_session`'s reset of it.
+            with self._sched_lock:
+                if self._session_over():
+                    return
+                if (self._reanchor_fade_remaining > 0
+                        and self._fade_anchor is not None
+                        and self._fade_anchor.shape == frame.shape):
+                    alpha = self._reanchor_fade_remaining / self.REANCHOR_FADE_FRAMES
+                    frame = (alpha * self._fade_anchor.astype(np.float32)
+                             + (1.0 - alpha) * frame.astype(np.float32)
+                             ).clip(0, 255).astype(np.uint8)
+                    self._reanchor_fade_remaining -= 1
+                    if self._reanchor_fade_remaining == 0:
+                        self._fade_anchor = None   # release
+                self._last_emitted_frame = frame
             # Blocking put, but give up once the session ends: end_session()
             # drains the queue only once, and with nobody consuming a plain
             # put() of the rest of the block would hang the worker forever
@@ -963,10 +965,15 @@ class AvatarWorker(threading.Thread):
                     # rather than a recursive one that produces ghosting.
                     # Only for the session this loop belongs to: when a new session has replaced it, this iteration is the last of the
                     # old one, and a fade armed now would blend the old avatar into the new session's first frames.
-                    if not self._session_over():
-                        if self._last_emitted_frame is not None:
-                            self._fade_anchor = self._last_emitted_frame.copy()
-                        self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+                    # The check and the writes are one critical section with `start_session` (which clears the fade state under the same lock),
+                    # so an old loop can never re-arm a fade after the new session has cleared it. The callback runs outside the lock.
+                    with self._sched_lock:
+                        armed = not self._session_over()
+                        if armed:
+                            if self._last_emitted_frame is not None:
+                                self._fade_anchor = self._last_emitted_frame.copy()
+                            self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+                    if armed:
                         log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
                                  f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
                         if self.on_reanchor is not None:

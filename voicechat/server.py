@@ -16,7 +16,7 @@ Then open http://<host>:8082 in a browser.
 """
 from __future__ import annotations
 
-import os, sys, asyncio, time, logging, argparse, threading, queue, ctypes, json
+import os, sys, asyncio, time, logging, argparse, threading, queue, ctypes, json, itertools
 from pathlib import Path
 from fractions import Fraction
 
@@ -721,7 +721,7 @@ PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
 # The session the avatar worker is attached to (set when /offer hands it the worker's rings): the only one that can speak.
 ACTIVE = ActiveSession()
-_SESSION_IDS = __import__("itertools").count(1)
+_SESSION_IDS = itertools.count(1)
 
 
 class _SayLLM:

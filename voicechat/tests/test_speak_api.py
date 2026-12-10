@@ -89,6 +89,8 @@ class Rig:
                         tag.settled += self.phrases
                     if self.fail:
                         tag.failed += self.phrases
+                if getattr(self, 'boom', False):
+                    raise RuntimeError('tts exploded')
                 await asyncio.sleep(self.reply_s)
             finally:
                 self.running -= 1
@@ -547,6 +549,18 @@ def test_a_request_answered_not_scheduled_cuts_what_it_had_already_written_into_
         return r.status
     assert with_client(rig2, body2) == 500
     assert rig2.worker.cuts == [7.0]
+
+
+def test_a_reply_pipeline_that_raises_retracts_what_it_had_already_queued_or_written():
+    rig = Rig()
+    rig.boom = True
+    rig.start_ts = 9.0
+
+    async def body(c):
+        r = await post(c, "/speak", {"text": "hello", "wait": True})
+        return r.status
+    assert with_client(rig, body) == 500
+    assert rig.worker.cuts == [9.0] and all(t.cancelled for t in rig.tags)
 
 
 def test_a_line_whose_request_was_retracted_is_never_recorded_as_said():

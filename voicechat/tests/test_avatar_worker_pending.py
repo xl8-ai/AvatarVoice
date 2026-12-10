@@ -369,27 +369,34 @@ def test_the_mlx_drain_settles_a_failing_phrase_too():
     assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
 
 
+class _SpyLock:
+    """A lock that records what `w` looks like at the moment it is first taken (the first replacement of session state happens under it)."""
+    def __init__(self, w, seen):
+        self._real, self._w, self._seen = threading.Lock(), w, seen
+
+    def __enter__(self):
+        self._seen.setdefault("gen_at_first_state_write", self._w._session_gen)
+        self._seen.setdefault("over_at_first_state_write", self._w._session_over())
+        self._seen.setdefault("pcm_ring_still_old", self._w.pcm_ring is self._seen.get("old_pcm"))
+        return self._real.__enter__()
+
+    def __exit__(self, *a):
+        return self._real.__exit__(*a)
+
+
 def test_a_new_session_moves_the_generation_before_it_replaces_any_session_state():
     w = make_worker()
-    seen = {}
     old_q = queue.Queue()
     w.out_q = old_q
     w._loop_gen, w._loop_q = w._session_gen, old_q
-
-    class Spy(queue.Queue):
-        pass
-
-    new_q = Spy()
-    # While start_session replaces the queue, an emitter that already saw "not over" must find it over as soon as it sees the new state.
-    real_clear = w._session_end.clear
-
-    def clear_and_look():
-        seen["over_when_state_is_replaced"] = w._session_over()
-        real_clear()
-
-    w._session_end.clear = clear_and_look
+    seen = {"old_pcm": w.pcm_ring}
+    w._sched_lock = _SpyLock(w, seen)
+    new_q = queue.Queue()
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=new_q, now_fn=lambda: 0.0)
-    assert seen["over_when_state_is_replaced"] is True
+    # At the first place session state is replaced (the rings, under the scheduling lock) the generation has already moved, so an emitter
+    # that sees anything of the new session also sees its own session as over.
+    assert seen["pcm_ring_still_old"] is True
+    assert seen["gen_at_first_state_write"] == 1 and seen["over_at_first_state_write"] is True
     assert w._loop_q is old_q, "the running loop keeps its own session's queue until the next loop starts"
 
 
@@ -516,12 +523,13 @@ def test_the_epoch_moves_together_with_the_new_sessions_rings_not_before_them():
 
     def spy():
         seen["rings_replaced_first"] = w.pcm_ring is new_pcm
-        seen["gen_moved_first"] = w._session_gen == 1
+        seen["epoch_not_moved_yet"] = w._tts_epoch == 0
         real()
+        seen["epoch_moved_in_the_same_step"] = w._tts_epoch == 1
 
     w._drop_inflight_tts_locked = spy
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
-    assert seen == {"rings_replaced_first": True, "gen_moved_first": True}
+    assert seen == {"rings_replaced_first": True, "epoch_not_moved_yet": True, "epoch_moved_in_the_same_step": True}
 
 
 def test_a_phrase_that_fails_after_its_features_were_written_takes_them_back():

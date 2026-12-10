@@ -135,6 +135,7 @@ def test_make_tts_picks_the_backend_from_the_environment(monkeypatch):
     import types
 
     monkeypatch.setitem(sys.modules, "ptts", types.ModuleType("ptts"))   # the bundled model is not needed to choose
+    monkeypatch.delitem(sys.modules, "voicechat.tts", raising=False)     # so the module bound to the fake is not left cached for later tests
     from voicechat import tts as tts_module
 
     class FakePhonon:

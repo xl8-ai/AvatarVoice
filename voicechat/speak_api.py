@@ -262,6 +262,11 @@ class SpeakApi:
                 if task.cancelled():
                     return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
                 raise
+            except Exception:
+                # The reply pipeline itself failed (TTS or the like): whatever it had already queued or written must not play after the error
+                # answer, or a retry would say it twice.
+                self._retract(tag)
+                raise
             worker = self._worker()
             settled = await self._wait_settled(tag)
             # Cut by a stop or a barge-in, or the worker moved to a newer session meanwhile (its queued phrases were dropped, which
