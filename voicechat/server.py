@@ -59,10 +59,10 @@ from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
-from voicechat.session_state import ActiveSession, release_session
+from voicechat.session_state import ActiveSession, barge_in_worker, release_session
 from voicechat.prewarm import start_prewarm, stop_prewarm
 from voicechat.ice import add_public_candidates
-from voicechat.tts_google import GoogleTTS, voice_after_avatar_switch
+from voicechat.tts_google import GoogleTTS, read_phrases, voice_after_avatar_switch
 from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
@@ -672,9 +672,10 @@ def make_vad(session: Session) -> VADWorker:
         if barged:
             log.info(f"[{session.id}] barge-in: cancelling reply_task")
             session.reply_task.cancel()
-        if AVATAR_WORKER is not None:
-            cursor = session.now() - (_playback_delay(AVATAR_WORKER) + session.lipsync_offset_s)
-            AVATAR_WORKER.barge_in(max(0.0, cursor))
+        worker = barge_in_worker(ACTIVE, session, AVATAR_WORKER)    # only the session the worker is attached to may cut it
+        if worker is not None:
+            cursor = session.now() - (_playback_delay(worker) + session.lipsync_offset_s)
+            worker.barge_in(max(0.0, cursor))
 
     async def on_done(audio: np.ndarray, start_ts: float, end_ts: float):
         log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
@@ -1050,15 +1051,20 @@ async def prewarm_session(app):
 
 
 async def preload_tts(app):
-    """AF_TTS_PRELOAD_FILE: phrases (one per line) to synthesise at start-up, so the avatar's quick acknowledgements start at once."""
+    """AF_TTS_PRELOAD_FILE: phrases (one per line) to synthesise at start-up, so the avatar's quick acknowledgements start at once.
+    Optional: an unreadable file is a warning, not a failed start; the task is cancelled at shutdown."""
     path = os.environ.get("AF_TTS_PRELOAD_FILE")
     if not path or TTS is None or not hasattr(TTS, "preload"):
         return
-    phrases = [l.strip() for l in open(path, encoding="utf-8") if l.strip()]
-    app["preload_tts"] = asyncio.create_task(TTS.preload(phrases))
+    phrases = await asyncio.to_thread(read_phrases, path)
+    if phrases:
+        app["preload_tts"] = asyncio.create_task(TTS.preload(phrases))
 
 
 async def on_shutdown(app):
+    task = app.get("preload_tts")
+    if task is not None and not task.done():
+        task.cancel()
     await asyncio.gather(*[s.close() for s in SESSIONS.values()], return_exceptions=True)
     await asyncio.gather(*[pc.close() for pc in PCS], return_exceptions=True)
     SESSIONS.clear(); PCS.clear()

@@ -50,6 +50,16 @@ def voice_after_avatar_switch(is_google: bool, current, gender: str, phonon_male
     return phonon_male if gender == "male" else phonon_female
 
 
+def read_phrases(path: str) -> list:
+    """The phrases to preload, one per line (blank lines skipped). An unreadable file gives none and a warning: the preload is optional."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return [line.strip() for line in f if line.strip()]
+    except OSError as e:
+        log.warning(f"cannot read AF_TTS_PRELOAD_FILE {path!r}: {e}")
+        return []
+
+
 def pcm_from_wav(data: bytes) -> np.ndarray:
     """Float32 samples from a LINEAR16 response (Google prepends a WAV header)."""
     if data[:4] == b"RIFF":
@@ -81,8 +91,8 @@ class GoogleTTS:
             self.voice = voice
 
     async def _http_post(self, url: str, headers: dict, body: dict) -> dict:
-        import httpx
         if self._client is None:
+            import httpx
             self._client = httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0))
         r = await self._client.post(url, headers=headers, json=body)
         if r.status_code != 200:

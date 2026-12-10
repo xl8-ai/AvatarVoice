@@ -196,3 +196,66 @@ def test_after_an_avatar_switch_only_the_right_kind_of_voice_is_changed():
     assert f(True, "en-US-Neural2-F", "male", "Miles", "Harper") is None                              # another Google voice: kept, not replaced by a Phonon name
     assert f(False, "Harper", "male", "Miles", "Harper") == "Miles"                                   # the bundled model: its default for the gender
     assert f(False, None, "female", "Miles", "Harper") == "Harper"
+
+
+class FakeResponse:
+    def __init__(self, status_code, text="", payload=None):
+        self.status_code, self.text, self._payload = status_code, text, payload or {}
+
+    def json(self):
+        return self._payload
+
+
+class FakeClient:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    async def post(self, url, headers=None, json=None):
+        self.calls.append((url, headers, json))
+        return self.response
+
+
+def test_the_real_http_path_sends_the_key_only_as_a_header_and_reports_an_error_with_its_body():
+    import pytest
+    tts = GoogleTTS(api_key="k")
+    audio = base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()
+    tts._client = FakeClient(FakeResponse(200, payload={"audioContent": audio}))
+    out = asyncio.run(tts.synth("Hello."))
+    url, headers, body = tts._client.calls[0]
+    assert headers == {"x-goog-api-key": "k"} and "key=" not in url and out.size > 0
+    tts._client = FakeClient(FakeResponse(403, text="quota exceeded " + "x" * 400))
+    with pytest.raises(RuntimeError, match=r"HTTP 403: quota exceeded") as e:
+        asyncio.run(tts.synth("Another."))
+    assert len(str(e.value)) < 300, "the body is truncated"
+    assert "k" != str(e.value) and "x-goog-api-key" not in str(e.value), "the key is not in the error"
+
+
+def test_without_a_key_and_without_an_injected_post_it_refuses_to_start(monkeypatch):
+    import pytest
+    monkeypatch.delenv("GOOGLE_TTS_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GOOGLE_TTS_API_KEY"):
+        GoogleTTS()
+
+
+def test_a_phrase_that_fails_to_preload_does_not_stop_the_others(caplog):
+    async def post(url, headers, body):
+        if body["input"]["text"] == "bad":
+            raise RuntimeError("quota")
+        return {"audioContent": base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()}
+
+    tts = GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=post)
+    with caplog.at_level("WARNING"):
+        asyncio.run(tts.preload(["bad", "ok"]))
+    assert ("en-US-Chirp3-HD-Aoede", "ok") in tts._cache and ("en-US-Chirp3-HD-Aoede", "bad") not in tts._cache
+    assert "bad" in caplog.text and "quota" in caplog.text
+
+
+def test_the_preload_file_skips_blank_lines_and_a_missing_file_is_a_warning(tmp_path, caplog):
+    from voicechat.tts_google import read_phrases
+    f = tmp_path / "phrases.txt"
+    f.write_text("I see.\n\n   \nGood question.\n", encoding="utf-8")
+    assert read_phrases(str(f)) == ["I see.", "Good question."]
+    with caplog.at_level("WARNING"):
+        assert read_phrases(str(tmp_path / "missing.txt")) == []
+    assert "cannot read AF_TTS_PRELOAD_FILE" in caplog.text

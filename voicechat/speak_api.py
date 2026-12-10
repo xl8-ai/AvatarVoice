@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import time
 import weakref
@@ -31,6 +32,8 @@ class SpeakSession(Protocol):
 
     def now(self) -> float: ...
 
+
+log = logging.getLogger("speak-api")
 
 # How long /speak with "wait" gives the worker to put the new speech into the rings before it reports a duration.
 SETTLE_TIMEOUT_S = 5.0
@@ -132,7 +135,11 @@ class SpeakApi:
             def intact():
                 return self._stops.get(sess, 0) == stops_at_start and self._active() is sess
             try:
-                await task
+                # `wait`, not `await task`: awaiting a task directly would cancel it along with this watcher, and could not tell
+                # the reply being cut (nothing to record) from the watcher itself being cancelled (which must propagate).
+                await asyncio.wait({task})
+                if task.cancelled() or task.exception() is not None:
+                    return                      # the reply was cut or failed: nothing to record
                 if tag.submitted == 0:
                     return                      # the text produced no speech
                 if not await self._wait_settled(tag):
@@ -142,10 +149,9 @@ class SpeakApi:
                 await asyncio.sleep(self._playing_for(sess, self._worker(), tag))
                 if intact():
                     self._on_spoken(text, mark)
-            except asyncio.CancelledError:
-                return
             except Exception:
-                return
+                # Recording what was said is best effort: a failure here must not reach the request, but it is not hidden either.
+                log.debug("recording a spoken line failed", exc_info=True)
 
         t = asyncio.ensure_future(watch())
         self._background.add(t)
@@ -247,6 +253,9 @@ class SpeakApi:
             # also settles them): in both cases the speech did not play.
             if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+            if not settled:
+                # The worker did not deal with this request's phrases in time: it is not "queued", whatever the caller reads from `ok`.
+                return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "timed out waiting for the speech to be scheduled"}, status=504)
             if tag.submitted == 0:
                 # Nothing was handed to the worker (the text has nothing to say, or the voice returned no audio): "nothing pending" is not "scheduled".
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the text produced no speech"}, status=422)

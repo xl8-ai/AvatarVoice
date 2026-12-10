@@ -653,3 +653,41 @@ def test_a_stop_after_a_line_has_played_does_not_unrecord_it():
         await post(c, "/stop", {})                              # a later cut changes nothing about what was said
     with_client(rig, body)
     assert rig.recorded == ["done line"]
+
+
+def test_a_waited_speak_the_worker_does_not_settle_in_time_is_a_timeout_not_a_success():
+    rig = Rig(settle_timeout_s=0.1)
+    rig.hold = True                                      # the worker never settles the phrase
+
+    async def body(c):
+        r = await post(c, "/speak", {"text": "hello", "wait": True})
+        return r.status, await r.json()
+    status, out = with_client(rig, body)
+    assert status == 504 and out["ok"] is False and out["scheduled"] is False and "timed out" in out["error"]
+
+
+def test_a_failure_while_recording_is_logged_and_cancelling_the_watcher_is_not_swallowed(caplog):
+    rig = Rig()
+    def boom(text, mark):
+        raise RuntimeError("history is broken")
+    rig.api._on_spoken = boom
+    async def body(c):
+        with caplog.at_level("DEBUG", logger="speak-api"):
+            await post(c, "/speak", {"text": "hello"})
+            await asyncio.gather(*list(rig.api._background))
+    with_client(rig, body)
+    assert "recording a spoken line failed" in caplog.text
+
+    async def cancel():
+        rig2 = Rig(reply_s=5.0)
+        sess = rig2.sessions["s1"]
+        from voicechat.phrase_tag import PhraseTag
+        task = rig2._start(sess, "long")
+        rig2.api._watch_until_played(sess, task, "long", 0, PhraseTag())
+        watcher = list(rig2.api._background)[0]
+        await asyncio.sleep(0.02)
+        watcher.cancel()                                 # the watcher itself, not the reply: cancellation must propagate
+        results = await asyncio.gather(watcher, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        task.cancel()
+    asyncio.run(cancel())

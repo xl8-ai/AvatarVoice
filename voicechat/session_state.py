@@ -35,3 +35,9 @@ def release_session(active: ActiveSession, sess, worker, llm) -> bool:
         if llm is not None:
             llm.reset()
     return owns
+
+
+def barge_in_worker(active: ActiveSession, sess, worker):
+    """The worker to cut when `sess`'s visitor starts speaking, or None. Only the session the worker is attached to may cut it: an older
+    session still listening (its peer connection not yet closed) would otherwise drop the new session's queued speech."""
+    return worker if worker is not None and active.get() is sess else None
