@@ -264,14 +264,22 @@ class SpeakApi:
             except asyncio.CancelledError:
                 if task.cancelled():
                     return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+                # HTTP handler cancelled (client disconnect) but task is still running: retract so a retry doesn't speak the line twice.
+                self._retract(tag)
+                if not task.done():
+                    task.cancel()
                 raise
             except Exception:
                 # The reply pipeline itself failed (TTS or the like): whatever it had already queued or written must not play after the error
                 # answer, or a retry would say it twice.
                 self._retract(tag)
                 raise
-            worker = self._worker()
-            settled = await self._wait_settled(tag)
+            try:
+                worker = self._worker()
+                settled = await self._wait_settled(tag)
+            except asyncio.CancelledError:
+                self._retract(tag)
+                raise
             # Cut by a stop or a barge-in, or the worker moved to a newer session meanwhile (its queued phrases were dropped, which
             # also settles them): in both cases the speech did not play.
             if stopped() or self._active() is not sess:

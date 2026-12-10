@@ -902,6 +902,13 @@ async def set_avatar(request):
 async def offer(request):
     init_singletons()
 
+    # Cancel the previous reply first, before resetting history: a reply that
+    # enters stream() after the reset would capture the new generation and
+    # incorrectly append to the new session's history.
+    previous = ACTIVE.get()
+    if previous is not None and previous.reply_task and not previous.reply_task.done():
+        previous.reply_task.cancel()
+
     # Belt-and-suspenders: also clear LLM history here. If the previous
     # session didn't close cleanly (crash, abandoned tab, etc.) sess.close()
     # may not have run; this guarantees fresh conversation per /offer.
@@ -983,10 +990,8 @@ async def offer(request):
     def _on_reanchor():
         try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
         except Exception: pass
-    # The session being replaced stops speaking: a reply pipeline of its own still running would otherwise submit phrases that land on this one's rings.
-    previous = ACTIVE.get()
-    if previous is not None and previous.reply_task and not previous.reply_task.done():
-        previous.reply_task.cancel()
+    # The previous reply was already cancelled at the top of this function (before LLM.reset()) to prevent
+    # in-flight replies from capturing the new generation and appending to the new session's history.
     AVATAR_WORKER.start_session(
         uv_ring=sess.user_video_ring,
         af_ring=sess.avatar_audio_feat_ring,
