@@ -120,3 +120,49 @@ def test_an_api_key_is_sent_as_a_bearer_header_and_none_means_no_header():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+
+
+def test_the_warm_up_sends_the_key_too():
+    saved = {n: sys.modules.get(n) for n in ("httpx", "voicechat.llm")}
+    httpx = MagicMock()
+    sys.modules["httpx"] = httpx
+    sys.modules.pop("voicechat.llm", None)
+    try:
+        from voicechat.llm import VLLMClient
+        VLLMClient(model="m", api_key="secret").warmup()
+        assert httpx.post.call_args.kwargs["headers"] == {"Authorization": "Bearer secret"}
+    finally:
+        for name, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod
+
+
+def test_a_real_turn_trims_the_front_of_the_history_and_a_mark_from_before_it_is_then_dropped(client):
+    import asyncio
+
+    class Resp:
+        status_code = 200
+        async def aiter_lines(self):
+            yield 'data: {"choices":[{"delta":{"content":"ok"}}]}'
+            yield "data: [DONE]"
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+
+    client._client.stream = lambda *a, **k: Resp()
+    client.max_history = 1
+
+    async def turn(text):
+        async for _ in client.stream(text):
+            pass
+
+    before_all = client.mark()                 # before any turn
+    asyncio.run(turn("first"))
+    after_first = client.mark()                # after turn 1: two messages
+    asyncio.run(turn("second"))                # four messages, two trimmed from the front
+    assert client.trimmed == 2 and len(client.history) == 2
+    client.note_spoken("gone", before_all)
+    assert all("gone" not in m["content"] for m in client.history), "a place that has been trimmed away is dropped"
+    assert client.mark() == (client.generation, 4), "marks keep counting from the start of the conversation after the trim"
+    assert after_first == (client.generation, 2)

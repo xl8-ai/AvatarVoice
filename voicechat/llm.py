@@ -45,6 +45,7 @@ class VLLMClient:
         self.max_history = max_history
         # A bearer key for an endpoint that wants one (AF_LLM_API_KEY): the presenter's bridge, when it is reachable from outside.
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        self._headers = headers
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0), headers=headers)
 
     def warmup(self) -> None:
@@ -53,7 +54,7 @@ class VLLMClient:
         Synchronous, so it doesn't bind the async client to a temporary event loop."""
         t0 = time.perf_counter()
         try:
-            httpx.post(f"{self.base_url}/chat/completions", timeout=60.0, json={
+            httpx.post(f"{self.base_url}/chat/completions", timeout=60.0, headers=self._headers, json={
                 "model": self.model, "max_tokens": 1, "messages": [
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": "Hi"}]}).raise_for_status()
