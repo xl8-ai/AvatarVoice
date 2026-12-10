@@ -188,8 +188,13 @@ class AvatarWorker(threading.Thread):
         # Count it before it can be taken: the worker thread may dequeue and settle it the moment it is in the queue.
         with self._tts_pending_lock:
             self._tts_pending += 1
+        # The phrase carries the epoch it was submitted in: a barge-in or a session change after this moves the epoch on, and the
+        # phrase is then dropped when it finishes. (Sampling the epoch in the consumer, before it blocks waiting for work, would
+        # give a phrase that arrives after such a change the OLD epoch and drop it wrongly.)
+        with self._sched_lock:
+            epoch = self._tts_epoch
         try:
-            self.tts_in_q.put_nowait((phrase, pcm_16k))
+            self.tts_in_q.put_nowait((phrase, pcm_16k, epoch))
         except queue.Full:
             self._tts_settled()
             log.warning("tts_in_q full, dropping phrase")
@@ -559,9 +564,8 @@ class AvatarWorker(threading.Thread):
             return
 
         while not self._shutdown.is_set():
-            epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get(timeout=0.1)
+                phrase, pcm_16k, epoch = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
             try:
@@ -595,7 +599,7 @@ class AvatarWorker(threading.Thread):
         af = self.af
         while True:
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             # Round UP to next whole video frame and zero-pad, instead of
@@ -654,7 +658,11 @@ class AvatarWorker(threading.Thread):
         vid = ((vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0)
         vid = vid.permute(0, 2, 3, 1).contiguous().to(torch.uint8).numpy()   # [k, H, W, 3]
         dt = 1.0 / 25
+        # This session's queue, read once: a new session replaces self.out_q, and the rest of this block must not land on it.
+        q = self.out_q
         for i, frame in enumerate(vid):
+            if self._session_over():
+                return
             if (self._reanchor_fade_remaining > 0
                     and self._fade_anchor is not None
                     and self._fade_anchor.shape == frame.shape):
@@ -672,7 +680,7 @@ class AvatarWorker(threading.Thread):
             # (it never returned to idle for the next session).
             while True:
                 try:
-                    self.out_q.put((block_start_ts + i * dt, frame), timeout=0.1)
+                    q.put((block_start_ts + i * dt, frame), timeout=0.1)
                     break
                 except queue.Full:
                     if self._session_over():

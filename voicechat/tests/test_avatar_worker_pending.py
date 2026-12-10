@@ -138,3 +138,61 @@ def test_a_loop_that_began_before_a_new_session_took_over_is_over():
     assert w._session_over() is False
     w.end_session()
     assert w._session_over() is True
+
+
+def test_a_phrase_submitted_after_a_session_change_is_scheduled_even_if_the_consumer_was_already_waiting():
+    # The wav2vec thread blocks on the queue; the epoch moves on while it waits (a new session attaches); the next phrase must not
+    # be dropped as if it belonged to the old epoch: it is stamped with the epoch it was submitted in.
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    w.submit_tts("warm-up", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t")
+    assert w.pcm_ring.writes, "the warm-up line reached the rings"
+    assert w.tts_pending == 0
+
+
+def test_a_phrase_submitted_before_a_barge_in_is_dropped_whatever_the_consumer_does():
+    w = make_worker()
+    w.submit_tts("before", PCM)
+    item = w.tts_in_q.get_nowait()                  # taken by the consumer just before the barge-in
+    w.barge_in(0.0)
+    w._schedule_phrase(item[2], item[0], FEATS, item[1], 1.0, "t")
+    assert w.pcm_ring.writes == [] and w.tts_pending == 0
+
+
+class FakeTensor:
+    """Enough of a tensor for _emit_pixel_block: every step returns itself, and numpy() gives k frames."""
+    def __init__(self, k):
+        self._k = k
+    def __getattr__(self, name):
+        if name == "numpy":
+            return lambda: np.zeros((self._k, 2, 2, 3), dtype=np.uint8)
+        if name in ("min", "max"):
+            return lambda *a, **k: 0.0
+        return lambda *a, **k: self
+    def __sub__(self, o): return self
+    def __truediv__(self, o): return self
+    def __mul__(self, o): return self
+    def __add__(self, o): return self
+
+
+def test_the_rest_of_a_block_never_lands_on_the_next_sessions_queue():
+    w = make_worker()
+    w._reanchor_fade_remaining = 0
+    w._fade_anchor = None
+    old_q = queue.Queue()
+    w.out_q = old_q
+    w._loop_gen = w._session_gen
+    new_q = queue.Queue()
+    real_put = old_q.put
+
+    def put_then_a_new_session_attaches(item, timeout=None):
+        real_put(item, timeout=timeout)
+        if old_q.qsize() == 1:
+            w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=new_q, now_fn=lambda: 0.0)
+
+    old_q.put = put_then_a_new_session_attaches
+    w._emit_pixel_block(FakeTensor(5), 0.0)
+    assert new_q.empty(), "nothing of the old block reached the new session"
+    assert old_q.qsize() == 1, "and the old block stopped once its session was over"

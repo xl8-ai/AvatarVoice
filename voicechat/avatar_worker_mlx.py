@@ -125,9 +125,8 @@ class MLXAvatarWorker(AvatarWorker):
         """wav2vec each queued TTS phrase and schedule features + PCM into the
         rings at the generation horizon (same scheduling as the CUDA worker)."""
         while True:
-            epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             try:
