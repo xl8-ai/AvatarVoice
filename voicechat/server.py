@@ -739,7 +739,8 @@ def _start_say(sess, text: str) -> "asyncio.Task":
 
 
 SPEAK_API = SpeakApi(SESSIONS, ACTIVE.get, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say,
-                     on_spoken=lambda text: LLM.note_spoken(text) if LLM is not None else None)
+                     on_spoken=lambda text, mark: LLM.note_spoken(text, mark) if LLM is not None else None,
+                     spoken_mark=lambda: LLM.mark() if LLM is not None else None)
 
 
 async def index(request):

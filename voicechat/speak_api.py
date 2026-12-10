@@ -42,7 +42,8 @@ class SpeakApi:
         get_worker: Callable[[], Any],
         playback_delay: Callable[[Any], float],
         start_reply: Callable[[Any, str], "asyncio.Task"],
-        on_spoken: Optional[Callable[[str], None]] = None,
+        on_spoken: Optional[Callable[[str, Any], None]] = None,
+        spoken_mark: Optional[Callable[[], Any]] = None,
         environ: Any = os.environ,
         settle_timeout_s: float = SETTLE_TIMEOUT_S,
     ):
@@ -53,6 +54,8 @@ class SpeakApi:
         self._start_reply = start_reply
         # Called with a line once it has finished playing, uncut (the model's history learns what the avatar really said).
         self._on_spoken = on_spoken
+        # Taken when a line is asked for and handed back with it (where in the model's history the line belongs).
+        self._spoken_mark = spoken_mark
         self._background: set = set()
         self._environ = environ
         self._settle_timeout_s = settle_timeout_s
@@ -73,7 +76,8 @@ class SpeakApi:
     def _authorised(self, request: web.Request) -> bool:
         token = self._token()
         given = request.headers.get("Authorization", "")
-        return bool(token) and hmac.compare_digest(given.encode(), f"Bearer {token}".encode())
+        # aiohttp decodes header bytes with surrogateescape: encode the same way, so a header that is not valid UTF-8 is a 401, not an error.
+        return bool(token) and hmac.compare_digest(given.encode("utf-8", "surrogateescape"), f"Bearer {token}".encode("utf-8", "surrogateescape"))
 
     def _active(self):
         """The session the avatar worker is attached to, if it is still connected."""
@@ -115,7 +119,7 @@ class SpeakApi:
     def _failures(self, worker) -> int:
         return getattr(worker, "tts_failed", 0) if worker is not None else 0
 
-    def _watch_until_played(self, sess, task, text: str, stops_at_start: int, failed_at_start: int) -> None:
+    def _watch_until_played(self, sess, task, text: str, stops_at_start: int, failed_at_start: int, mark: Any = None) -> None:
         """Tell `on_spoken` about `text` once it has played to the end: after the reply task finished, the audio reached the rings without a
         failure, and then for as long as it plays, with no stop, barge-in or change of session in between. A line that was cut is not
         recorded (nothing, rather than a claim that it was said)."""
@@ -134,7 +138,7 @@ class SpeakApi:
                     return
                 await asyncio.sleep(self._playing_for(sess, worker))
                 if intact():
-                    self._on_spoken(text)
+                    self._on_spoken(text, mark)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -198,14 +202,18 @@ class SpeakApi:
         if err is not None:
             return err
         interrupt, wait = bool(data.get("interrupt")), bool(data.get("wait"))
-        stops_at_entry = self._stops.get(sess, 0)
-        stopped = lambda: self._stops.get(sess, 0) != stops_at_entry   # a /stop came in after this request did: it cuts this one too
+        base = [self._stops.get(sess, 0)]
+        stopped = lambda: self._stops.get(sess, 0) != base[0]   # a /stop came in after this request did: it cuts this one too
 
         # The whole request, including the wait for the speech to be scheduled, is under the session's lock: a later /speak
         # cannot submit or cut audio while this one is still measuring, so its numbers describe its own speech.
         async with self._lock(sess):
             prev = sess.reply_task
             if interrupt:
+                # This cuts what is playing: an earlier line's watcher must see it (it would otherwise record a truncated line as said).
+                # Not counted against this request itself, which starts after the cut.
+                self.note_stop(sess)
+                base[0] = self._stops.get(sess, 0)
                 if prev and not prev.done():
                     prev.cancel()
                 # Cut what is playing and queued too: the reply task ends once the speech is handed over, long before it has played.
@@ -220,7 +228,7 @@ class SpeakApi:
             failed_at_start = self._failures(self._worker())
             task = self._start_reply(sess, text)
             sess.reply_task = task
-            self._watch_until_played(sess, task, text, stops_at_entry, failed_at_start)
+            self._watch_until_played(sess, task, text, base[0], failed_at_start, self._spoken_mark() if self._spoken_mark else None)
             if not wait:
                 return web.json_response({"ok": True, "session_id": sess.id})
             try:

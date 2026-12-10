@@ -50,7 +50,7 @@ class Rig:
         self.reply_s = reply_s
         self.env = {"AF_SPEAK_TOKEN": TOKEN} if env is None else env
         self.recorded = []
-        self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, on_spoken=(self.recorded.append if record else None), environ=self.env, settle_timeout_s=settle_timeout_s)
+        self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, on_spoken=((lambda text, mark: self.recorded.append(text)) if record else None), spoken_mark=lambda: 'mark', environ=self.env, settle_timeout_s=settle_timeout_s)
 
     def _get_active(self):
         if self.active is not None:
@@ -545,3 +545,37 @@ def test_no_recording_hook_means_nothing_is_watched():
         assert (await post(c, "/speak", {"text": "hi"})).status == 200
     with_client(rig, body)
     assert rig.recorded == []
+
+
+def test_an_interrupting_speak_cuts_an_earlier_line_that_is_still_playing_so_it_is_not_recorded():
+    rig = Rig()
+    rig.sessions["s1"].avatar_audio_pcm_ring.write_ts = 100.0 + 0.5 + 0.3     # the first line has 0.3 s still to play
+    async def body(c):
+        await post(c, "/speak", {"text": "first line"})
+        await asyncio.sleep(0.05)
+        await post(c, "/speak", {"text": "second line", "interrupt": True})   # cuts the rings: "first line" never finishes
+        await asyncio.sleep(0.6)
+    with_client(rig, body)
+    assert "first line" not in rig.recorded
+    assert rig.worker.cuts, "playback was cut"
+
+
+def test_the_mark_is_taken_when_the_line_is_asked_for_and_handed_back_with_it():
+    marks = []
+    rig = Rig()
+    rig.api._spoken_mark = lambda: ("gen", 3)
+    rig.api._on_spoken = lambda text, mark: marks.append((text, mark))
+    async def body(c):
+        await post(c, "/speak", {"text": "hello"})
+        await asyncio.sleep(0.1)
+    with_client(rig, body)
+    assert marks == [("hello", ("gen", 3))]
+
+
+def test_a_header_that_is_not_valid_utf8_is_unauthorised_not_an_error():
+    async def body(c):
+        r = await c.post("/speak", json={"text": "hi"}, headers={"Authorization": "Bearer \udcff\udcfe"})
+        assert r.status == 401
+        r = await c.get("/sessions", headers={"Authorization": "\udc80"})
+        assert r.status == 401
+    with_client(Rig(), body)

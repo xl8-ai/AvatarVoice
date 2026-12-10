@@ -34,6 +34,8 @@ class VLLMClient:
         self.base_url = base_url
         self.system_prompt = system_prompt
         self.history: List[dict] = []
+        # Bumped by reset(): a line recorded for a conversation that has been cleared since belongs to nothing.
+        self.generation = 0
         self.max_history = max_history
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
 
@@ -53,17 +55,31 @@ class VLLMClient:
 
     def reset(self):
         self.history.clear()
+        self.generation += 1
 
-    def note_spoken(self, text: str) -> None:
+    def mark(self) -> tuple:
+        """Where the conversation is now: (generation, length). Handed back to `note_spoken` so a line goes where it was said."""
+        return (self.generation, len(self.history))
+
+    def note_spoken(self, text: str, mark: tuple | None = None) -> None:
         """Record a line the avatar said that did not come from this model (an outside program's /speak), so the next turn's model knows
-        it was said. Joins the assistant message before it when there is one (turns alternate); the history stays within its limit."""
+        it was said. With the `mark` taken when the line was asked for, it goes at that place in the conversation (a turn that landed
+        while it played stays after it) and is dropped if the conversation was reset meanwhile. It joins the assistant message before it
+        when there is one (turns alternate); the history stays within its limit."""
         text = (text or "").strip()
         if not text:
             return
-        if self.history and self.history[-1]["role"] == "assistant":
-            self.history[-1] = {"role": "assistant", "content": f'{self.history[-1]["content"]} {text}'}
+        if mark is not None:
+            generation, pos = mark
+            if generation != self.generation:
+                return
+            pos = min(pos, len(self.history))
         else:
-            self.history.append({"role": "assistant", "content": text})
+            pos = len(self.history)
+        if pos > 0 and self.history[pos - 1]["role"] == "assistant":
+            self.history[pos - 1] = {"role": "assistant", "content": f'{self.history[pos - 1]["content"]} {text}'}
+        else:
+            self.history.insert(pos, {"role": "assistant", "content": text})
         if len(self.history) > self.max_history * 2:
             self.history = self.history[-self.max_history * 2:]
 

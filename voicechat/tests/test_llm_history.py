@@ -40,3 +40,25 @@ def test_empty_text_is_ignored_and_the_history_stays_within_its_limit(client):
         client.note_spoken(f"a{i}")
     assert len(client.history) <= client.max_history * 2
     assert client.history[-1]["content"] == "a5"
+
+
+def test_a_line_goes_where_it_was_said_and_is_dropped_if_the_conversation_was_reset(client):
+    client.history = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello."}]
+    mark = client.mark()
+    # a visitor turn lands while the line plays
+    client.history += [{"role": "user", "content": "and then?"}, {"role": "assistant", "content": "Then this."}]
+    client.note_spoken("Scripted line.", mark)
+    assert client.history[1] == {"role": "assistant", "content": "Hello. Scripted line."}, "joined the turn it followed, not the later reply"
+    assert client.history[-1]["content"] == "Then this."
+    # a reset (a new session) while it played: it belongs to nothing
+    mark2 = client.mark()
+    client.reset()
+    client.note_spoken("Old session line.", mark2)
+    assert client.history == []
+    assert client.generation == 1
+
+
+def test_a_mark_past_the_end_after_trimming_is_clamped(client):
+    mark = (client.generation, 99)
+    client.note_spoken("Hello.", mark)
+    assert client.history == [{"role": "assistant", "content": "Hello."}]
