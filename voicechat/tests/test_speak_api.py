@@ -480,6 +480,25 @@ def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_ses
     assert out["interrupted"] is True and out["playing_for_s"] == 0.0
 
 
+def test_an_interrupting_speak_that_waited_for_the_lock_does_not_cut_a_session_that_attached_meanwhile():
+    rig = Rig(sessions=("s1",), active="s1")
+    rig.hold = True
+
+    async def body(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True, "session_id": "s1"}))
+        await asyncio.sleep(0.05)
+        second = asyncio.ensure_future(post(c, "/speak", {"text": "again", "interrupt": True, "session_id": "s1"}))   # waits for the lock
+        await asyncio.sleep(0.05)
+        rig.sessions["s2"] = FakeSession("s2")      # a new /offer attaches the worker
+        rig.active = "s2"
+        rig.settle()
+        await first
+        return (await second).status
+    status = with_client(rig, body)
+    assert status == 409
+    assert rig.worker.cuts == [], "the new session's audio was not cut"
+
+
 def test_a_line_is_recorded_for_the_model_only_after_it_has_played_to_the_end():
     rig = Rig()                                   # nothing in the ring: it "plays" for 0 s
     async def body(c):

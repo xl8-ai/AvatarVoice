@@ -218,6 +218,9 @@ class SpeakApi:
         # The whole request, including the wait for the speech to be scheduled, is under the session's lock: a later /speak
         # cannot submit or cut audio while this one is still measuring, so its numbers describe its own speech.
         async with self._lock(sess):
+            # The lock may have been held by an in-flight reply while a new session attached: cutting now would cut the new session's audio.
+            if self._active() is not sess:
+                return web.json_response({"error": "the session closed or is no longer the one the avatar is showing"}, status=409)
             prev = sess.reply_task
             if interrupt:
                 # This cuts what is playing: an earlier line's watcher must see it (it would otherwise record a truncated line as said).
