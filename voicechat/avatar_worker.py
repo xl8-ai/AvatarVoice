@@ -163,13 +163,13 @@ class AvatarWorker(threading.Thread):
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
         with self._state_lock:
-            # First of all: from here on, a loop (or an emitter) still running for the previous session sees that its session is
-            # over, before any of the session's state is replaced under it.
-            self._session_gen += 1
-            # The new rings and the new epoch arrive together, under the lock `_schedule_phrase` checks and writes under: a phrase that
-            # finished wav2vec for the old session either wrote to the old rings before this, or sees the new epoch and is dropped. It can
-            # never be written onto the new session's rings.
+            # The new rings, the new epoch, and the new session generation arrive together under _sched_lock: a phrase that finished
+            # wav2vec for the old session either wrote to the old rings before this (and is tagged with the old session_gen), or sees
+            # the new epoch and is dropped. It can never be written onto the new session's rings with the new session's generation tag.
             with self._sched_lock:
+                # Increment _session_gen inside _sched_lock so that _schedule_phrase, which reads _session_gen while holding this lock,
+                # always sees a generation consistent with the rings it writes to.
+                self._session_gen += 1
                 self.uv_ring = uv_ring
                 self.af_ring = af_ring
                 self.pcm_ring = pcm_ring

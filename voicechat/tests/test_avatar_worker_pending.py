@@ -416,16 +416,17 @@ class _SpyLock:
         self._real, self._w, self._seen = threading.Lock(), w, seen
 
     def __enter__(self):
-        self._seen.setdefault("gen_at_first_state_write", self._w._session_gen)
-        self._seen.setdefault("over_at_first_state_write", self._w._session_over())
+        self._seen.setdefault("gen_before_lock", self._w._session_gen)
         self._seen.setdefault("pcm_ring_still_old", self._w.pcm_ring is self._seen.get("old_pcm"))
         return self._real.__enter__()
 
     def __exit__(self, *a):
+        self._seen.setdefault("gen_at_exit", self._w._session_gen)
+        self._seen.setdefault("pcm_ring_new_at_exit", self._w.pcm_ring is not self._seen.get("old_pcm"))
         return self._real.__exit__(*a)
 
 
-def test_a_new_session_moves_the_generation_before_it_replaces_any_session_state():
+def test_a_new_session_moves_the_generation_together_with_the_rings_under_the_lock():
     w = make_worker()
     old_q = queue.Queue()
     w.out_q = old_q
@@ -434,10 +435,14 @@ def test_a_new_session_moves_the_generation_before_it_replaces_any_session_state
     w._sched_lock = _SpyLock(w, seen)
     new_q = queue.Queue()
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=new_q, now_fn=lambda: 0.0)
-    # At the first place session state is replaced (the rings, under the scheduling lock) the generation has already moved, so an emitter
-    # that sees anything of the new session also sees its own session as over.
-    assert seen["pcm_ring_still_old"] is True
-    assert seen["gen_at_first_state_write"] == 1 and seen["over_at_first_state_write"] is True
+    # The generation and the rings move together under _sched_lock: anyone holding the lock sees a consistent view.
+    # Before the lock is acquired, the old state is visible; at exit, both have changed atomically.
+    assert seen["pcm_ring_still_old"] is True, "rings are still old at __enter__ (before the lock is acquired)"
+    assert seen["gen_before_lock"] == 0, "generation is still old at __enter__ (before the lock is acquired)"
+    assert seen["gen_at_exit"] == 1, "generation moved inside the lock"
+    assert seen["pcm_ring_new_at_exit"] is True, "rings moved inside the lock too"
+    # After start_session completes, the old loop sees its session as over.
+    assert w._session_over() is True, "the old loop (loop_gen=0) sees itself as over (session_gen=1)"
     assert w._loop_q is old_q, "the running loop keeps its own session's queue until the next loop starts"
 
 
