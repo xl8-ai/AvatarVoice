@@ -780,6 +780,27 @@ async def speak(request):
 
 
 
+async def stop_speaking(request):
+    """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued (same bearer token as /speak)."""
+    token = os.environ.get("AF_SPEAK_TOKEN")
+    if not token or request.headers.get("Authorization", "") != f"Bearer {token}":
+        return web.json_response({"error": "unauthorized"}, status=401)
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    sid = data.get("session_id") if isinstance(data, dict) else None
+    sess = SESSIONS.get(sid) if sid else (list(SESSIONS.values())[-1] if SESSIONS else None)
+    if sess is None:
+        return web.json_response({"ok": True, "session_id": None})
+    task = sess.reply_task
+    if task and not task.done():
+        task.cancel()
+    if AVATAR_WORKER is not None:
+        AVATAR_WORKER.barge_in(max(0.0, sess.now() - (_playback_delay(AVATAR_WORKER) + sess.lipsync_offset_s)))
+    return web.json_response({"ok": True, "session_id": sess.id})
+
+
 async def sessions_status(request):
     """GET /sessions: how many browser sessions are connected (same bearer token as /speak)."""
     token = os.environ.get("AF_SPEAK_TOKEN")
@@ -1178,6 +1199,7 @@ def main():
     app.router.add_post("/set-avatar", set_avatar)
     app.router.add_post("/offer", offer)
     app.router.add_post("/speak", speak)
+    app.router.add_post("/stop", stop_speaking)
     app.router.add_get("/sessions", sessions_status)
     app.on_startup.append(prewarm_session)
     app.on_startup.append(preload_tts)
