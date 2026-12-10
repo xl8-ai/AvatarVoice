@@ -55,6 +55,7 @@ class Rig:
         self.hold = False
         self.fail = False
         self.tags = []
+        self.end_ts = None   # where each reply's speech ends in the ring (the worker sets it per request)
         self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, on_spoken=((lambda text, mark: self.recorded.append(text)) if record else None), spoken_mark=lambda: 'mark', environ=self.env, settle_timeout_s=settle_timeout_s)
 
     def _get_active(self):
@@ -75,6 +76,8 @@ class Rig:
                 if tag is not None:
                     self.tags.append(tag)
                     tag.submitted += self.phrases
+                    if self.end_ts is not None:
+                        tag.end_ts = self.end_ts
                     if not self.hold:
                         tag.settled += self.phrases
                     if self.fail:
@@ -628,3 +631,25 @@ def test_a_text_that_produced_no_speech_is_not_reported_as_scheduled_or_recorded
         await asyncio.gather(*list(rig.api._background))
     with_client(rig, body)
     assert rig.recorded == []
+
+
+def test_a_line_is_recorded_when_it_ends_even_if_a_later_line_extends_the_ring_after_it():
+    rig = Rig()
+    rig.end_ts = 99.8                                           # this line ends 0.3 s from now
+    rig.sessions["s1"].avatar_audio_pcm_ring.write_ts = 110.0   # a later /speak has appended far more audio after it
+    async def body(c):
+        await post(c, "/speak", {"text": "first line"})
+        await asyncio.wait_for(asyncio.gather(*list(rig.api._background)), 2.0)   # sleeping to the end of the ring would take 10 s
+    with_client(rig, body)
+    assert rig.recorded == ["first line"]
+
+
+def test_a_stop_after_a_line_has_played_does_not_unrecord_it():
+    rig = Rig()
+    rig.end_ts = 99.5                                           # already played
+    async def body(c):
+        await post(c, "/speak", {"text": "done line"})
+        await asyncio.gather(*list(rig.api._background))
+        await post(c, "/stop", {})                              # a later cut changes nothing about what was said
+    with_client(rig, body)
+    assert rig.recorded == ["done line"]

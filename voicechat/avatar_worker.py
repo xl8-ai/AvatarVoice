@@ -220,9 +220,16 @@ class AvatarWorker(threading.Thread):
             log.exception(f"[{tag}] scheduling the phrase failed")
 
     def _drop_inflight_tts(self) -> None:
-        """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's rings."""
+        """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's
+        rings; and phrases still queued are dropped now and settled (not left pending until the next session loop drains them)."""
         with self._sched_lock:
             self._tts_epoch += 1
+            while True:
+                try:
+                    item = self.tts_in_q.get_nowait()
+                except queue.Empty:
+                    break
+                self._tts_settled(owner=item[3])
 
     def submit_tts(self, phrase: str, pcm_16k: np.ndarray, owner=None) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
@@ -297,6 +304,8 @@ class AvatarWorker(threading.Thread):
                 target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
                 self.af_ring.write(feats_np, start_ts=target_ts)
                 self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+                if owner is not None:
+                    owner.end_ts = max(owner.end_ts, self.pcm_ring.write_ts)   # where this request's speech ends
                 scheduled = ok = True
         finally:
             # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;

@@ -378,3 +378,24 @@ def test_a_full_queue_counts_against_the_request_that_was_dropped():
     w.submit_tts("a", PCM, first)
     w.submit_tts("b", PCM, second)                 # dropped
     assert (first.failed, second.failed, second.done) == (0, 1, True)
+
+
+def test_ending_a_session_settles_what_was_still_queued_instead_of_leaving_it_pending():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    tag = PhraseTag()
+    w.submit_tts("a", PCM, tag)
+    w.submit_tts("b", PCM, tag)
+    w.end_session()                                   # no session loop may ever run again to drain the queue (the MLX worker drains only at a loop's start)
+    assert w.tts_in_q.empty() and w.tts_pending == 0
+    assert (tag.submitted, tag.settled, tag.failed, tag.done) == (2, 2, 0, True)
+
+
+def test_the_end_of_a_requests_speech_is_recorded_as_it_is_scheduled():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    tag = PhraseTag()
+    w.submit_tts("a", np.zeros(16000, dtype=np.float32), tag)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
+    assert tag.end_ts == pytest.approx(w.pcm_ring.write_ts) and tag.end_ts > 0

@@ -114,9 +114,12 @@ class SpeakApi:
             sess.reply_task = start()
             return True
 
-    def _playing_for(self, sess, worker) -> float:
+    def _playing_for(self, sess, worker, tag=None) -> float:
+        """How long until this request's speech has played: to where ITS audio ends (`tag.end_ts`), not to the end of the ring, which a later
+        /speak extends. Without a scheduled phrase (or a tag), the end of the ring."""
         delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
-        return max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
+        end = (tag.end_ts if tag is not None and tag.end_ts else None) or sess.avatar_audio_pcm_ring.write_ts
+        return max(0.0, end - (sess.now() - delay))
 
     def _watch_until_played(self, sess, task, text: str, stops_at_start: int, tag, mark: Any = None) -> None:
         """Tell `on_spoken` about `text` once it has played to the end: after the reply task finished, something was submitted and all of it
@@ -136,7 +139,7 @@ class SpeakApi:
                     return
                 if tag.failed or not intact():
                     return
-                await asyncio.sleep(self._playing_for(sess, self._worker()))
+                await asyncio.sleep(self._playing_for(sess, self._worker(), tag))
                 if intact():
                     self._on_spoken(text, mark)
             except asyncio.CancelledError:
@@ -250,7 +253,7 @@ class SpeakApi:
             # A phrase of this request that failed (a ring write error, a full queue) is settled too, so "nothing pending" is not "it reached the rings".
             if tag.failed:
                 return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the speech could not be scheduled"}, status=500)
-            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(self._playing_for(sess, worker), 2), "scheduled": settled})
+            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(self._playing_for(sess, worker, tag), 2), "scheduled": settled})
 
     async def stop(self, request: web.Request) -> web.Response:
         """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued."""

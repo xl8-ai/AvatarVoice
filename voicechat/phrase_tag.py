@@ -11,6 +11,9 @@ class PhraseTag:
         self.submitted = 0
         self.settled = 0
         self.failed = 0
+        # Where in the audio ring this request's speech ends (set by the worker as it schedules each phrase): how long THIS line plays,
+        # whatever a later /speak adds after it. 0 until something has been scheduled.
+        self.end_ts = 0.0
 
     @property
     def done(self) -> bool:
