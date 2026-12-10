@@ -499,6 +499,25 @@ def test_an_interrupting_speak_that_waited_for_the_lock_does_not_cut_a_session_t
     assert rig.worker.cuts == [], "the new session's audio was not cut"
 
 
+def test_a_stop_that_lands_while_an_interrupting_speak_waits_for_the_lock_still_cuts_it():
+    rig = Rig(sessions=("s1",), active="s1")
+    rig.hold = True
+
+    async def body(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True, "session_id": "s1"}))
+        await asyncio.sleep(0.05)
+        second = asyncio.ensure_future(post(c, "/speak", {"text": "again", "interrupt": True, "session_id": "s1"}))   # waits for the lock
+        await asyncio.sleep(0.05)
+        rig.api.note_stop(rig.sessions["s1"])        # a /stop or the visitor speaking, after the second request arrived
+        rig.settle()
+        await first
+        r = await second
+        return r.status, await r.json()
+    status, out = with_client(rig, body)
+    assert status == 200 and out["interrupted"] is True
+    assert "again" not in rig.spoken, "the line that arrived before the stop was not started"
+
+
 def test_a_line_is_recorded_for_the_model_only_after_it_has_played_to_the_end():
     rig = Rig()                                   # nothing in the ring: it "plays" for 0 s
     async def body(c):

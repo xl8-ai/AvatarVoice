@@ -293,6 +293,12 @@ class AvatarWorker(threading.Thread):
             self.gen_horizon = next_block_ts
             self._release_played()
 
+    def _schedule_floor(self) -> float:
+        """The earliest time speech may be scheduled at: the start of the next block to be generated, and never behind what is already playing. Right after a
+        session attaches, the horizon is still the playhead at attach time (the primer has not finished), which playback has passed by the time the
+        first phrase is ready: writing there would lose the start of the line."""
+        return max(getattr(self, "gen_horizon", 0.0), self.playhead())
+
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""
         t = self.now() - self.RELEASE_MARGIN_S
@@ -313,7 +319,7 @@ class AvatarWorker(threading.Thread):
                     log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
                     ok = True   # dropped on purpose: not a failure
                     return
-                horizon = getattr(self, "gen_horizon", self.playhead())
+                horizon = self._schedule_floor()
                 target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
                 self.af_ring.write(feats_np, start_ts=target_ts)
                 try:
@@ -694,7 +700,7 @@ class AvatarWorker(threading.Thread):
             # written, so it has no mouth motion; writing there would play
             # audio against silent-mouth frames. gen_horizon guarantees the
             # avatar block that gets drawn for this audio actually sees it.
-            horizon = getattr(self, "gen_horizon", self.playhead())
+            horizon = self._schedule_floor()
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)

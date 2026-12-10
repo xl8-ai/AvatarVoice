@@ -181,6 +181,16 @@ def test_a_finishing_old_loop_cannot_publish_its_clock_or_release_on_the_new_ses
     assert w.gen_horizon == 3.0
 
 
+def test_speech_right_after_a_session_attaches_is_not_scheduled_behind_playback():
+    w = make_worker()
+    clock = {"t": 10.0}
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 10.0, playhead_fn=lambda: clock["t"])
+    clock["t"] = 14.0                              # the primer took a while: playback is past where the session attached
+    w._schedule_phrase(w._tts_epoch, "early", FEATS, PCM, 1.0, "t")
+    start_ts = w.pcm_ring.writes[-1][0]
+    assert start_ts >= 14.0, "the start of the line would never be played"
+
+
 def test_a_phrase_submitted_after_a_session_change_is_scheduled_even_if_the_consumer_was_already_waiting():
     # The wav2vec thread blocks on the queue; the epoch moves on while it waits (a new session attaches); the next phrase must not
     # be dropped as if it belonged to the old epoch: it is stamped with the epoch it was submitted in.

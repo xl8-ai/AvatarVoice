@@ -226,7 +226,8 @@ class SpeakApi:
                 # This cuts what is playing: an earlier line's watcher must see it (it would otherwise record a truncated line as said).
                 # Not counted against this request itself, which starts after the cut.
                 self.note_stop(sess)
-                base[0] = self._stops.get(sess, 0)
+                # Only this request's own stop is forgiven: a /stop or barge-in that landed while it waited for the lock still cuts it.
+                base[0] += 1
                 if prev and not prev.done():
                     prev.cancel()
                 # Cut what is playing and queued too: the reply task ends once the speech is handed over, long before it has played.
