@@ -8,10 +8,27 @@ import pytest
 
 STUBBED = ("torch", "ptts", "httpx", "scipy", "scipy.signal")
 
+def _package_attrs(names):
+    """The `voicechat.<module>` attributes the import system sets on the package as a side effect of importing a submodule, so a fixture can
+    put them back with the modules: otherwise `from voicechat import x` could still see a module built against stubs."""
+    import voicechat
+    attrs = [n.split(".", 1)[1] for n in names if n.startswith("voicechat.")]
+    return {a: (hasattr(voicechat, a), getattr(voicechat, a, None)) for a in attrs}
+
+
+def _restore_package_attrs(saved):
+    import voicechat
+    for attr, (had, value) in saved.items():
+        if had:
+            setattr(voicechat, attr, value)
+        elif hasattr(voicechat, attr):
+            delattr(voicechat, attr)
+
 
 @pytest.fixture(scope="module")
 def rp_module():
     saved = {n: sys.modules.get(n) for n in (*STUBBED, "voicechat.reply_pipeline", "voicechat.tts", "voicechat.llm")}
+    attrs = _package_attrs(("voicechat.reply_pipeline", "voicechat.tts", "voicechat.llm"))
     for name in STUBBED:
         sys.modules[name] = MagicMock()
     for name in ("voicechat.reply_pipeline", "voicechat.tts", "voicechat.llm"):
@@ -23,6 +40,7 @@ def rp_module():
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = mod
+    _restore_package_attrs(attrs)
 
 
 @pytest.mark.parametrize("phrase", ["Hello.", "42", "안녕하세요", "こんにちは。", "你好", "Привет!", "Où est la gare ?", "!!! ok"])

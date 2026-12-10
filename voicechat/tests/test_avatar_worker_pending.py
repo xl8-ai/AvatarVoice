@@ -15,6 +15,22 @@ STUBBED = ("torch", "torch._dynamo", "torch.nn", "torch.nn.functional", "cv2", "
 _AW = None       # AvatarWorker, imported with the stubs in place (see the fixture)
 _MLX = None
 
+def _package_attrs(names):
+    """The `voicechat.<module>` attributes the import system sets on the package as a side effect of importing a submodule, so the fixture can
+    put them back with the modules (otherwise `from voicechat import x` could still see a module built against stubs)."""
+    import voicechat
+    attrs = [n.split(".", 1)[1] for n in names if n.startswith("voicechat.")]
+    return {a: (hasattr(voicechat, a), getattr(voicechat, a, None)) for a in attrs}
+
+
+def _restore_package_attrs(saved):
+    import voicechat
+    for attr, (had, value) in saved.items():
+        if had:
+            setattr(voicechat, attr, value)
+        elif hasattr(voicechat, attr):
+            delattr(voicechat, attr)
+
 
 @pytest.fixture(scope="module", autouse=True)
 def worker_classes():
@@ -22,6 +38,7 @@ def worker_classes():
     stubs cannot leak into other tests whatever the collection order."""
     global _AW, _MLX
     saved = {n: sys.modules.get(n) for n in (*STUBBED, "voicechat.avatar_worker", "voicechat.avatar_worker_mlx")}
+    attrs = _package_attrs(("voicechat.avatar_worker", "voicechat.avatar_worker_mlx"))
     for name in STUBBED:
         sys.modules[name] = MagicMock()
     sys.modules.pop("voicechat.avatar_worker", None)
@@ -35,6 +52,7 @@ def worker_classes():
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = mod
+    _restore_package_attrs(attrs)
 
 
 class Ring:

@@ -65,3 +65,19 @@ async def retire_previous_session(active: ActiveSession, llm, wait_s: float = 2.
         await asyncio.wait({task}, timeout=wait_s)
     if llm is not None:
         llm.reset()
+
+
+async def hand_over(active: ActiveSession, llm, worker, read_request, build_session):
+    """The order of a new /offer, in one place: read the request, build the new session (both can fail: then nothing has been touched and the
+    visitor who is live stays attached), and only then retire the previous session, give the worker the new one's rings and attach it.
+    `build_session(request)` returns the session and the keyword arguments for `worker.start_session`. Nothing is awaited between the retire and
+    the attach apart from the retire's own bounded wait. Returns the new session."""
+    request = await read_request()
+    built = build_session(request)
+    if asyncio.iscoroutine(built):
+        built = await built
+    sess, start_kwargs = built
+    await retire_previous_session(active, llm)
+    worker.start_session(**start_kwargs)
+    active.attach(sess)
+    return sess

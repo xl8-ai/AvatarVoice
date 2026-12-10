@@ -59,7 +59,7 @@ from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
-from voicechat.session_state import retire_previous_session, ActiveSession, barge_in_worker, release_session
+from voicechat.session_state import hand_over, ActiveSession, barge_in_worker, release_session
 from voicechat.prewarm import start_prewarm, stop_prewarm
 from voicechat.ice import add_public_candidates
 from voicechat.tts_google import GoogleTTS, read_phrases, voice_after_avatar_switch
@@ -902,96 +902,101 @@ async def set_avatar(request):
 async def offer(request):
     init_singletons()
 
-    await stop_prewarm(request.app)
-    params = await request.json()
-    offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
+    async def read_request():
+        await stop_prewarm(request.app)
+        return await request.json()
 
-    # Empty ice servers list = skip STUN. For local/LAN delivery the host
-    # candidates alone are enough and we don't pay ~1 s waiting for STUN.
-    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-    PCS.add(pc)
-    session_id = f"s{next(_SESSION_IDS)}"
-    sess = Session(session_id)
-    SESSIONS[session_id] = sess
-    log.info(f"[{session_id}] new peer connection")
+    def build_session(params):
+        """Everything that can fail while the live visitor is still attached: the offer, the peer, the new session's handlers."""
+        offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
 
-    @pc.on("track")
-    def on_track(track):
-        log.info(f"[{session_id}] inbound track: {track.kind}")
-        if track.kind == "audio":
-            sess.add_task(asyncio.create_task(consume_mic(track, sess)))
-        # Video track from browser is accepted (needed for WebRTC SDP
-        # negotiation) but not consumed — FaceCropper is disabled, user
-        # motion is zeroed, and nothing needs the frames.
+        # Empty ice servers list = skip STUN. For local/LAN delivery the host
+        # candidates alone are enough and we don't pay ~1 s waiting for STUN.
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        PCS.add(pc)
+        session_id = f"s{next(_SESSION_IDS)}"
+        sess = Session(session_id)
+        SESSIONS[session_id] = sess
+        log.info(f"[{session_id}] new peer connection")
 
-    @pc.on("datachannel")
-    def on_datachannel(channel):
-        log.info(f"[{session_id}] data channel: {channel.label}")
-        if channel.label == "chat":
-            sess.chat_ch = channel
-            @channel.on("message")
-            def on_chat_msg(msg):
-                try:
-                    data = json.loads(msg)
-                except Exception:
-                    return
-                t = data.get("type")
-                if t == "barge-in":
-                    sess.barge_in_enabled = bool(data.get("enabled", True))
-                    log.info(f"[{session_id}] barge-in {'enabled' if sess.barge_in_enabled else 'disabled'}")
-                elif t == "mute-mic":
-                    sess.mic_muted = bool(data.get("muted", False))
-                    log.info(f"[{session_id}] mic {'muted' if sess.mic_muted else 'unmuted'}")
-                elif t == "config":
-                    key = data.get("key"); value = data.get("value")
-                    if key == "lipsync":
-                        # milliseconds in from the client; store as seconds
-                        sess.lipsync_offset_s = float(value) / 1000.0
-                        log.info(f"[{session_id}] lipsync offset = {value:.0f} ms")
+        @pc.on("track")
+        def on_track(track):
+            log.info(f"[{session_id}] inbound track: {track.kind}")
+            if track.kind == "audio":
+                sess.add_task(asyncio.create_task(consume_mic(track, sess)))
+            # Video track from browser is accepted (needed for WebRTC SDP
+            # negotiation) but not consumed — FaceCropper is disabled, user
+            # motion is zeroed, and nothing needs the frames.
+
+        @pc.on("datachannel")
+        def on_datachannel(channel):
+            log.info(f"[{session_id}] data channel: {channel.label}")
+            if channel.label == "chat":
+                sess.chat_ch = channel
+                @channel.on("message")
+                def on_chat_msg(msg):
+                    try:
+                        data = json.loads(msg)
+                    except Exception:
                         return
-                    if sess.vad is None: return
-                    cfg = sess.vad.cfg
-                    if key == "rms":
-                        cfg.rms_gate = float(value)
-                    elif key == "prob":
-                        cfg.speech_prob_threshold = float(value)
-                    elif key == "enter":
-                        # seconds → chunks (32 ms each)
-                        cfg.enter_speech_frames = max(1, int(round(float(value) * 1000 / 32)))
-                    log.info(f"[{session_id}] config {key}={value} → "
-                             f"rms={cfg.rms_gate} prob={cfg.speech_prob_threshold} "
-                             f"enter={cfg.enter_speech_frames}")
+                    t = data.get("type")
+                    if t == "barge-in":
+                        sess.barge_in_enabled = bool(data.get("enabled", True))
+                        log.info(f"[{session_id}] barge-in {'enabled' if sess.barge_in_enabled else 'disabled'}")
+                    elif t == "mute-mic":
+                        sess.mic_muted = bool(data.get("muted", False))
+                        log.info(f"[{session_id}] mic {'muted' if sess.mic_muted else 'unmuted'}")
+                    elif t == "config":
+                        key = data.get("key"); value = data.get("value")
+                        if key == "lipsync":
+                            # milliseconds in from the client; store as seconds
+                            sess.lipsync_offset_s = float(value) / 1000.0
+                            log.info(f"[{session_id}] lipsync offset = {value:.0f} ms")
+                            return
+                        if sess.vad is None: return
+                        cfg = sess.vad.cfg
+                        if key == "rms":
+                            cfg.rms_gate = float(value)
+                        elif key == "prob":
+                            cfg.speech_prob_threshold = float(value)
+                        elif key == "enter":
+                            # seconds → chunks (32 ms each)
+                            cfg.enter_speech_frames = max(1, int(round(float(value) * 1000 / 32)))
+                        log.info(f"[{session_id}] config {key}={value} → "
+                                 f"rms={cfg.rms_gate} prob={cfg.speech_prob_threshold} "
+                                 f"enter={cfg.enter_speech_frames}")
 
-    @pc.on("connectionstatechange")
-    async def on_state():
-        log.info(f"[{session_id}] pc state: {pc.connectionState}")
-        if pc.connectionState in ("failed", "closed", "disconnected"):
-            await sess.close()
-            SESSIONS.pop(session_id, None)
-            PCS.discard(pc)
-            try: await pc.close()
-            except: pass
+        @pc.on("connectionstatechange")
+        async def on_state():
+            log.info(f"[{session_id}] pc state: {pc.connectionState}")
+            if pc.connectionState in ("failed", "closed", "disconnected"):
+                await sess.close()
+                SESSIONS.pop(session_id, None)
+                PCS.discard(pc)
+                try: await pc.close()
+                except: pass
 
-    # Hand this session's rings to the persistent avatar worker
-    sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
-    def _on_reanchor():
-        try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
-        except Exception: pass
-    # Only now, when the request has been read and the new peer exists, is the previous session retired: detached, its reply cancelled and
-    # waited for, then the conversation reset (see `retire_previous_session` for why in that order). A request that fails before this point
-    # leaves the visitor who is live untouched. Nothing awaits between this and the attach below, apart from that bounded wait.
-    # It also clears the model's history if that session did not close cleanly (crash, abandoned tab): a fresh conversation per /offer.
-    await retire_previous_session(ACTIVE, LLM)
-    AVATAR_WORKER.start_session(
-        uv_ring=sess.user_video_ring,
-        af_ring=sess.avatar_audio_feat_ring,
-        pcm_ring=sess.avatar_audio_pcm_ring,
-        out_q=sess.out_video_q,
-        now_fn=sess.now,
-        playhead_fn=lambda: sess.video_playhead,
-        on_reanchor=_on_reanchor,
-    )
-    ACTIVE.attach(sess)
+        # Hand this session's rings to the persistent avatar worker
+        sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
+        def _on_reanchor():
+            try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
+            except Exception: pass
+        built.update(pc=pc, offer_desc=offer_desc)
+        return sess, dict(
+            uv_ring=sess.user_video_ring,
+            af_ring=sess.avatar_audio_feat_ring,
+            pcm_ring=sess.avatar_audio_pcm_ring,
+            out_q=sess.out_video_q,
+            now_fn=sess.now,
+            playhead_fn=lambda: sess.video_playhead,
+            on_reanchor=_on_reanchor,
+        )
+
+    # The previous session is retired only once the request has been read and the new peer exists (`hand_over`): a request that fails
+    # before that leaves the visitor who is live untouched.
+    built = {}
+    sess = await hand_over(ACTIVE, LLM, AVATAR_WORKER, read_request, build_session)
+    pc, offer_desc = built["pc"], built["offer_desc"]
 
     # Start VAD/turn detect
     sess.vad = make_vad(sess)

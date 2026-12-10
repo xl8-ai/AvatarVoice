@@ -2,7 +2,9 @@ from unittest.mock import MagicMock
 
 import asyncio
 
-from voicechat.session_state import ActiveSession, barge_in_worker, release_session, retire_previous_session
+import pytest
+
+from voicechat.session_state import ActiveSession, barge_in_worker, hand_over, release_session, retire_previous_session
 
 
 def test_only_the_active_session_ends_the_worker_and_resets_the_history():
@@ -86,16 +88,95 @@ def test_retiring_with_nothing_attached_or_no_model_is_fine_and_a_finished_reply
     asyncio.run(go())
 
 
-def test_offer_retires_the_previous_session_only_after_its_request_is_read_and_with_nothing_awaited_before_the_attach():
-    """The order inside `/offer`, pinned in its source (the handler needs the models to run): a failed request must leave the live visitor
-    attached, so the retire comes after the body is read, and straight into the worker's `start_session` and the attach."""
-    from pathlib import Path
-    src = (Path(__file__).resolve().parent.parent / "server.py").read_text()
-    body = src[src.index("async def offer(request):"):src.index("def _trim_ice_candidates")]
-    read = body.index("await request.json()")
-    retire = body.index("await retire_previous_session(")
-    start = body.index("AVATAR_WORKER.start_session(")
-    attach = body.index("ACTIVE.attach(sess)")
-    assert read < retire < start < attach
-    assert body.count("retire_previous_session(") == 1
-    assert "await " not in body[retire + len("await retire_previous_session(ACTIVE, LLM)"):attach], "nothing is awaited between the retire and the attach"
+def _old_session_with_a_reply(loop_events=None):
+    class Sess:
+        reply_task = None
+    return Sess()
+
+
+def test_a_request_or_a_session_that_cannot_be_built_leaves_the_live_visitor_attached_and_untouched():
+    for failing in ("read", "build"):
+        async def go():
+            active, worker, llm = ActiveSession(), MagicMock(), MagicMock()
+            live = _old_session_with_a_reply()
+            active.attach(live)
+
+            async def read_request():
+                if failing == "read":
+                    raise ValueError("bad body")
+                return {"sdp": "x"}
+
+            def build_session(request):
+                if failing == "build":
+                    raise RuntimeError("peer setup failed")
+                return object(), {}
+
+            with pytest.raises((ValueError, RuntimeError)):
+                await hand_over(active, llm, worker, read_request, build_session)
+            assert active.get() is live, "the visitor who is live is still the active session"
+            llm.reset.assert_not_called()
+            worker.start_session.assert_not_called()
+        asyncio.run(go())
+
+
+def test_a_successful_hand_over_retires_then_starts_the_worker_then_attaches_in_that_order():
+    async def go():
+        active, events = ActiveSession(), []
+        old, new = _old_session_with_a_reply(), object()
+        active.attach(old)
+
+        class Llm:
+            def reset(self):
+                events.append(f"reset (old still attached: {active.get() is old})")
+
+        class Worker:
+            def start_session(self, **kw):
+                events.append(f"start_session {kw} (attached: {active.get()})")
+
+        async def read_request():
+            events.append("read")
+            return "req"
+
+        async def build_session(request):               # a coroutine is fine too
+            events.append(f"build {request}")
+            return new, {"now_fn": 1}
+
+        got = await hand_over(active, Llm(), Worker(), read_request, build_session)
+        assert got is new and active.get() is new
+        assert events == ["read", "build req", "reset (old still attached: False)", "start_session {'now_fn': 1} (attached: None)"], events
+    asyncio.run(go())
+
+
+def test_a_reply_that_will_not_stop_does_not_hang_the_offer_and_one_that_is_already_over_is_not_waited_for():
+    async def go():
+        active, llm = ActiveSession(), MagicMock()
+        old = _old_session_with_a_reply()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stubborn():
+            started.set()
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    pass                                    # swallows the cancel and carries on, until the test lets it go
+
+        old.reply_task = asyncio.get_running_loop().create_task(stubborn())
+        await started.wait()
+        active.attach(old)
+        await retire_previous_session(active, llm, wait_s=0.05)
+        assert active.get() is None
+        llm.reset.assert_called_once()
+        assert not old.reply_task.done(), "it is still running; the offer went on regardless"
+        release.set()                                           # let it finish so the loop can close
+        old.reply_task.cancel()
+        await asyncio.wait({old.reply_task}, timeout=2)
+
+        done = _old_session_with_a_reply()
+        done.reply_task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
+        await done.reply_task
+        active.attach(done)
+        llm2 = MagicMock()
+        await retire_previous_session(active, llm2, wait_s=0.05)
+        llm2.reset.assert_called_once()
+    asyncio.run(go())

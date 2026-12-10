@@ -5,9 +5,27 @@ from unittest.mock import MagicMock
 import pytest
 
 
+def _package_attrs(names):
+    """The `voicechat.<module>` attributes the import system sets on the package as a side effect of importing a submodule, so a fixture can
+    put them back with the modules: otherwise `from voicechat import x` could still see a module built against stubs."""
+    import voicechat
+    attrs = [n.split(".", 1)[1] for n in names if n.startswith("voicechat.")]
+    return {a: (hasattr(voicechat, a), getattr(voicechat, a, None)) for a in attrs}
+
+
+def _restore_package_attrs(saved):
+    import voicechat
+    for attr, (had, value) in saved.items():
+        if had:
+            setattr(voicechat, attr, value)
+        elif hasattr(voicechat, attr):
+            delattr(voicechat, attr)
+
+
 @pytest.fixture()
 def client():
     saved = {n: sys.modules.get(n) for n in ("httpx", "voicechat.llm")}
+    attrs = _package_attrs(("voicechat.llm",))
     sys.modules["httpx"] = MagicMock()
     sys.modules.pop("voicechat.llm", None)
     from voicechat.llm import VLLMClient
@@ -17,6 +35,7 @@ def client():
             sys.modules.pop(name, None)
         else:
             sys.modules[name] = mod
+    _restore_package_attrs(attrs)
 
 
 def test_a_line_the_avatar_said_outside_the_model_joins_the_history(client):
@@ -105,6 +124,7 @@ def test_two_lines_asked_for_back_to_back_stay_in_order(client):
 
 def test_an_api_key_is_sent_as_a_bearer_header_and_none_means_no_header():
     saved = {n: sys.modules.get(n) for n in ("httpx", "voicechat.llm")}
+    attrs = _package_attrs(("voicechat.llm",))
     httpx = MagicMock()
     sys.modules["httpx"] = httpx
     sys.modules.pop("voicechat.llm", None)
@@ -120,10 +140,12 @@ def test_an_api_key_is_sent_as_a_bearer_header_and_none_means_no_header():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+        _restore_package_attrs(attrs)
 
 
 def test_the_warm_up_sends_the_key_too():
     saved = {n: sys.modules.get(n) for n in ("httpx", "voicechat.llm")}
+    attrs = _package_attrs(("voicechat.llm",))
     httpx = MagicMock()
     sys.modules["httpx"] = httpx
     sys.modules.pop("voicechat.llm", None)
@@ -137,6 +159,7 @@ def test_the_warm_up_sends_the_key_too():
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = mod
+        _restore_package_attrs(attrs)
 
 
 def test_a_real_turn_trims_the_front_of_the_history_and_a_mark_from_before_it_is_then_dropped(client):
