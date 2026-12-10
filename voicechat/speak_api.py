@@ -86,6 +86,20 @@ class SpeakApi:
             return None, web.json_response({"error": why, "active_session": active.id}, status=409)
         return active, None
 
+    def note_stop(self, sess) -> None:
+        """Record that the session's speech was cut (a /stop, or the visitor speaking over the avatar): a /speak already under way
+        sees it and neither starts nor reports its speech as scheduled."""
+        self._stops[sess] = self._stops.get(sess, 0) + 1
+
+    async def run_reply(self, sess, start: Callable[[], "asyncio.Task"]) -> None:
+        """Start a reply that is not a /speak (the visitor's turn) under the same session lock, so the two never run pipelines at once:
+        it waits for the reply in progress to finish, then starts and records its own."""
+        async with self._lock(sess):
+            prev = sess.reply_task
+            if prev and not prev.done():
+                await asyncio.wait({prev})
+            sess.reply_task = start()
+
     def _cut_playback(self, sess) -> None:
         worker = self._worker()
         if worker is not None:
@@ -192,7 +206,7 @@ class SpeakApi:
         if err is not None:
             return err
         # Noted first: a /speak already waiting for the previous reply (inside the lock) sees it and starts nothing.
-        self._stops[sess] = self._stops.get(sess, 0) + 1
+        self.note_stop(sess)
         task = sess.reply_task
         if task and not task.done():
             task.cancel()

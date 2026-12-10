@@ -150,3 +150,19 @@ def test_make_tts_picks_the_backend_from_the_environment(monkeypatch):
     assert isinstance(tts_module.make_tts(), GoogleTTS)
     monkeypatch.setenv("AF_TTS_BACKEND", "phonon")
     assert isinstance(tts_module.make_tts(), FakePhonon)
+
+
+def test_chirp_voices_get_no_speaking_rate_and_the_others_do():
+    bodies = []
+
+    async def post(url, headers, body):
+        bodies.append(body)
+        return {"audioContent": base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()}
+
+    async def run():
+        await GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=post).synth("a")
+        await GoogleTTS(voice="en-US-Neural2-F", api_key="k", post=post).synth("a")
+
+    asyncio.run(run())
+    assert "speakingRate" not in bodies[0]["audioConfig"]
+    assert bodies[1]["audioConfig"]["speakingRate"] == 1.0

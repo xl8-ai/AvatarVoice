@@ -370,3 +370,53 @@ def test_a_later_speak_does_not_run_until_an_earlier_wait_request_has_measured()
     out = with_client(rig, body)
     assert rig.spoken == ["one", "two"]
     assert out["playing_for_s"] == 2.5 and out["scheduled"] is True    # 102.0 - (100.0 - 0.5)
+
+
+def test_a_visitor_barge_in_stops_a_speak_that_is_waiting_for_the_previous_reply():
+    async def go():
+        rig = Rig(reply_s=5.0)
+        sess = rig.sessions["s1"]
+        sess.reply_task = rig._start(sess, "earlier")
+        await asyncio.sleep(0)
+
+        class Req:
+            headers = AUTH
+            async def json(self):
+                return {"text": "later"}
+
+        speak = asyncio.ensure_future(rig.api.speak(Req()))
+        await asyncio.sleep(0.02)
+        rig.api.note_stop(sess)                     # what server.py does when the visitor starts speaking
+        sess.reply_task.cancel()                    # ... and cancels the running reply
+        resp = await speak
+        assert rig.spoken == ["earlier"]
+        assert resp.status == 200 and b'"interrupted": true' in resp.body
+    asyncio.run(go())
+
+
+def test_a_visitor_barge_in_while_a_speak_waits_for_the_audio_reports_it_interrupted():
+    rig = Rig()
+    rig.worker.tts_pending = 1                      # never settles by itself
+
+    async def body(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
+        await asyncio.sleep(0.05)
+        rig.api.note_stop(rig.sessions["s1"])
+        r = await first
+        return await r.json()
+    out = with_client(rig, body)
+    assert out["interrupted"] is True and out["playing_for_s"] == 0.0
+
+
+def test_a_voice_turn_waits_for_the_reply_in_progress_under_the_same_lock():
+    async def go():
+        rig = Rig(reply_s=0.05)
+        sess = rig.sessions["s1"]
+        sess.reply_task = rig._start(sess, "speak")
+        await asyncio.sleep(0)
+        await rig.api.run_reply(sess, lambda: rig._start(sess, "voice turn"))
+        assert rig.running == 0, "the speak reply had finished before the voice turn was started"
+        await sess.reply_task
+        assert rig.spoken == ["speak", "voice turn"]
+        assert rig.max_running == 1, "the two pipelines never ran at once"
+    asyncio.run(go())

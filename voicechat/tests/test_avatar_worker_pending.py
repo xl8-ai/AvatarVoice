@@ -11,10 +11,30 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-for name in ("torch", "torch._dynamo", "torch.nn", "torch.nn.functional", "cv2", "inference"):
-    sys.modules.setdefault(name, MagicMock())
+STUBBED = ("torch", "torch._dynamo", "torch.nn", "torch.nn.functional", "cv2", "inference", "mlx", "mlx.core", "pipeline_mlx")
+_AW = None       # AvatarWorker, imported with the stubs in place (see the fixture)
+_MLX = None
 
-from voicechat.avatar_worker import AvatarWorker  # noqa: E402
+
+@pytest.fixture(scope="module", autouse=True)
+def worker_classes():
+    """Import the worker modules with torch and the model modules stubbed, and put sys.modules back as it was afterwards, so the
+    stubs cannot leak into other tests whatever the collection order."""
+    global _AW, _MLX
+    saved = {n: sys.modules.get(n) for n in (*STUBBED, "voicechat.avatar_worker", "voicechat.avatar_worker_mlx")}
+    for name in STUBBED:
+        sys.modules[name] = MagicMock()
+    sys.modules.pop("voicechat.avatar_worker", None)
+    sys.modules.pop("voicechat.avatar_worker_mlx", None)
+    import voicechat.avatar_worker as aw
+    import voicechat.avatar_worker_mlx as mlx
+    _AW, _MLX = aw.AvatarWorker, mlx.MLXAvatarWorker
+    yield
+    for name, mod in saved.items():
+        if mod is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = mod
 
 
 class Ring:
@@ -31,8 +51,8 @@ class Ring:
         self.cuts.append(ts)
 
 
-def make_worker(maxsize=32):
-    w = object.__new__(AvatarWorker)
+def make_worker(maxsize=32, cls=None):
+    w = object.__new__(cls or _AW)
     w.tts_in_q = queue.Queue(maxsize=maxsize)
     w._tts_pending = 0
     w._tts_pending_lock = threading.Lock()
@@ -41,6 +61,7 @@ def make_worker(maxsize=32):
     w._tts_epoch = 0
     w._session_gen = 0
     w._loop_gen = 0
+    w._loop_q = None
     w._session_end = threading.Event()
     w._session_ready = threading.Event()
     w._shutdown = threading.Event()
@@ -184,6 +205,7 @@ def test_the_rest_of_a_block_never_lands_on_the_next_sessions_queue():
     old_q = queue.Queue()
     w.out_q = old_q
     w._loop_gen = w._session_gen
+    w._loop_q = old_q
     new_q = queue.Queue()
     real_put = old_q.put
 
@@ -196,3 +218,68 @@ def test_the_rest_of_a_block_never_lands_on_the_next_sessions_queue():
     w._emit_pixel_block(FakeTensor(5), 0.0)
     assert new_q.empty(), "nothing of the old block reached the new session"
     assert old_q.qsize() == 1, "and the old block stopped once its session was over"
+
+
+def test_a_phrase_that_fails_in_wav2vec_is_settled_and_writes_nothing():
+    w = make_worker()
+    w.submit_tts("p", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+
+    def boom(pcm_, n):
+        raise RuntimeError("encoder failed")
+
+    w._handle_tts_item(phrase, pcm, epoch, boom, "t")
+    assert w.tts_pending == 0 and w.pcm_ring.writes == [] and w.af_ring.writes == []
+
+
+def test_a_phrase_that_encodes_is_padded_to_whole_frames_and_scheduled():
+    w = make_worker()
+    seen = {}
+
+    def encode(pcm_, n):
+        seen.update(n=n, size=pcm_.size)
+        return FEATS
+
+    w.submit_tts("p", np.zeros(700, dtype=np.float32))
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, encode, "t")
+    assert seen == {"n": 2, "size": 1280}
+    assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
+
+
+def test_the_mlx_drain_settles_a_failing_phrase_too():
+    w = make_worker(cls=_MLX)
+    w.pipe = MagicMock()
+    w.pipe.audio_features.side_effect = RuntimeError("encoder failed")
+    w.submit_tts("p", PCM)
+    w._drain_tts_queue()
+    assert w.tts_pending == 0 and w.tts_in_q.empty() and w.pcm_ring.writes == []
+    w.pipe.audio_features.side_effect = None
+    w.pipe.audio_features.return_value = [FEATS]
+    w.submit_tts("q", PCM)
+    w._drain_tts_queue()
+    assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
+
+
+def test_a_new_session_moves_the_generation_before_it_replaces_any_session_state():
+    w = make_worker()
+    seen = {}
+    old_q = queue.Queue()
+    w.out_q = old_q
+    w._loop_gen, w._loop_q = w._session_gen, old_q
+
+    class Spy(queue.Queue):
+        pass
+
+    new_q = Spy()
+    # While start_session replaces the queue, an emitter that already saw "not over" must find it over as soon as it sees the new state.
+    real_clear = w._session_end.clear
+
+    def clear_and_look():
+        seen["over_when_state_is_replaced"] = w._session_over()
+        real_clear()
+
+    w._session_end.clear = clear_and_look
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=new_q, now_fn=lambda: 0.0)
+    assert seen["over_when_state_is_replaced"] is True
+    assert w._loop_q is old_q, "the running loop keeps its own session's queue until the next loop starts"

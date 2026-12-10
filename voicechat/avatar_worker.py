@@ -89,6 +89,7 @@ class AvatarWorker(threading.Thread):
         # session cleared `_session_end` before the loop looked: it must not go on running on the new session's rings.
         self._session_gen = 0
         self._loop_gen = 0
+        self._loop_q = None   # the queue of the session the running loop belongs to (read once, when the loop starts)
         self._session_ready = threading.Event()
         self._session_end = threading.Event()
         self._shutdown = threading.Event()
@@ -147,6 +148,10 @@ class AvatarWorker(threading.Thread):
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
         with self._state_lock:
+            # First of all: from here on, a loop (or an emitter) still running for the previous session sees that its session is
+            # over, before any of the session's state is replaced under it.
+            self._session_gen += 1
+            self._drop_inflight_tts()
             self.uv_ring = uv_ring
             self.af_ring = af_ring
             self.pcm_ring = pcm_ring
@@ -172,10 +177,28 @@ class AvatarWorker(threading.Thread):
                     self._tts_settled()
             except queue.Empty:
                 pass
-            self._session_gen += 1
-            self._drop_inflight_tts()
             self._session_end.clear()
             self._session_ready.set()
+
+    def _handle_tts_item(self, phrase: str, pcm_16k: np.ndarray, epoch: int, encode, tag: str) -> None:
+        """Run one queued phrase through wav2vec (`encode(pcm, n_frames)` -> feature array) and schedule it. However it ends, the phrase
+        is settled exactly once: scheduled, dropped by a barge-in, or (here) failed, so `tts_pending` cannot stay stuck."""
+        try:
+            # Round UP to next whole video frame and zero-pad (keeps the trailing consonant on short phrases).
+            n_frames = max(1, (pcm_16k.size + 639) // 640)
+            n_samples_needed = n_frames * 640
+            if pcm_16k.size < n_samples_needed:
+                pcm_16k = np.concatenate([pcm_16k, np.zeros(n_samples_needed - pcm_16k.size, dtype=np.float32)])
+            else:
+                pcm_16k = pcm_16k[:n_samples_needed]
+            tt = time.perf_counter()
+            feats_np = encode(pcm_16k, n_frames)
+            ms = (time.perf_counter() - tt) * 1000
+        except Exception:
+            log.exception(f"[{tag}] phrase processing failed")
+            self._tts_settled()
+            return
+        self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag)
 
     def _drop_inflight_tts(self) -> None:
         """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's rings."""
@@ -312,7 +335,7 @@ class AvatarWorker(threading.Thread):
                 with self._state_lock:
                     self._session_ready.clear()
                     self._loop_gen = self._session_gen
-                    loop_q = self.out_q
+                    self._loop_q = loop_q = self.out_q
                 log.info("avatar worker: new session attached, running loop")
                 try:
                     self._run_loop()
@@ -568,29 +591,14 @@ class AvatarWorker(threading.Thread):
                 phrase, pcm_16k, epoch = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
-            try:
-                # Round UP to next whole video frame and zero-pad (keeps the
-                # trailing consonant on short phrases).
-                n_frames = max(1, (pcm_16k.size + 639) // 640)
-                n_samples_needed = n_frames * 640
-                if pcm_16k.size < n_samples_needed:
-                    pad = np.zeros(n_samples_needed - pcm_16k.size, dtype=np.float32)
-                    pcm_16k = np.concatenate([pcm_16k, pad])
-                else:
-                    pcm_16k = pcm_16k[:n_samples_needed]
-                tt = time.perf_counter()
+            def encode(pcm, n_frames):
                 with torch.cuda.stream(stream), torch.inference_mode(), \
                      torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    audio_tensor = torch.from_numpy(pcm_16k).unsqueeze(0).to(self.device)
+                    audio_tensor = torch.from_numpy(pcm).unsqueeze(0).to(self.device)
                     feats = self.af.audio_encoder.inference(audio_tensor, seq_len=n_frames)
-                # .cpu() blocks the wav2vec thread on its own stream — not the
-                # main worker's default stream.
-                feats_np = feats[0].float().cpu().numpy()
-                ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread")
-            except Exception:
-                log.exception("[wav2vec-thread] phrase processing failed")
-                self._tts_settled()
+                # .cpu() blocks the wav2vec thread on its own stream — not the main worker's default stream.
+                return feats[0].float().cpu().numpy()
+            self._handle_tts_item(phrase, pcm_16k, epoch, encode, "wav2vec-thread")
 
     def _drain_tts_queue(self):
         """Legacy in-thread wav2vec drain. No longer called — the dedicated
@@ -658,8 +666,9 @@ class AvatarWorker(threading.Thread):
         vid = ((vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0)
         vid = vid.permute(0, 2, 3, 1).contiguous().to(torch.uint8).numpy()   # [k, H, W, 3]
         dt = 1.0 / 25
-        # This session's queue, read once: a new session replaces self.out_q, and the rest of this block must not land on it.
-        q = self.out_q
+        # The queue of the session this loop runs for, fixed when the loop started: a new session replaces self.out_q, and the rest
+        # of this block must not land on it.
+        q = self._loop_q if self._loop_q is not None else self.out_q
         for i, frame in enumerate(vid):
             if self._session_over():
                 return

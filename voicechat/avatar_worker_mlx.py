@@ -62,7 +62,7 @@ class MLXAvatarWorker(AvatarWorker):
                 with self._state_lock:
                     self._session_ready.clear()
                     self._loop_gen = self._session_gen
-                    loop_q = self.out_q
+                    self._loop_q = loop_q = self.out_q
                 log.info("avatar worker (mlx): new session attached, running loop")
                 try:
                     self._run_loop()
@@ -129,20 +129,7 @@ class MLXAvatarWorker(AvatarWorker):
                 phrase, pcm_16k, epoch = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
-            try:
-                n_frames = max(1, (pcm_16k.size + 639) // 640)
-                n_samples_needed = n_frames * 640
-                if pcm_16k.size < n_samples_needed:
-                    pcm_16k = np.concatenate([pcm_16k, np.zeros(n_samples_needed - pcm_16k.size, np.float32)])
-                else:
-                    pcm_16k = pcm_16k[:n_samples_needed]
-                tt = time.perf_counter()
-                feats_np = np.array(self.pipe.audio_features(pcm_16k, n_frames, normalize=False)[0])
-                ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec")
-            except Exception:
-                log.exception("[wav2vec] phrase processing failed")
-                self._tts_settled()
+            self._handle_tts_item(phrase, pcm_16k, epoch, lambda pcm, n: np.array(self.pipe.audio_features(pcm, n, normalize=False)[0]), "wav2vec")
 
     def _emit(self, pixels: torch.Tensor, block_start_ts: float):
         self._emit_pixel_block(pixels.unsqueeze(0).float(), block_start_ts)

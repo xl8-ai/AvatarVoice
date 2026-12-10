@@ -87,8 +87,11 @@ class GoogleTTS:
         body = {
             "input": {"text": text},
             "voice": {"languageCode": language_of(self.voice), "name": self.voice},
-            "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": self.sample_rate, "speakingRate": self._rate},
+            "audioConfig": {"audioEncoding": "LINEAR16", "sampleRateHertz": self.sample_rate},
         }
+        # Chirp 3 HD voices reject a speaking rate; the other voices take it.
+        if "Chirp" not in self.voice:
+            body["audioConfig"]["speakingRate"] = self._rate
         res = await self._post(URL, {"x-goog-api-key": self._key}, body)
         audio = pcm_from_wav(base64.b64decode(res.get("audioContent", "")))
         if len(text) <= 80:

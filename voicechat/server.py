@@ -671,6 +671,7 @@ def make_vad(session: Session) -> VADWorker:
         #       audio playback cursor (same position AvatarAudioTrack reads). LLM +
         #       TTS run faster than realtime, so most of a reply is usually already
         #       in the rings; letting it play out meant barge-in did nothing.
+        SPEAK_API.note_stop(session)   # a /speak under way sees that the visitor cut in
         barged = session.reply_task and not session.reply_task.done()
         if barged:
             log.info(f"[{session.id}] barge-in: cancelling reply_task")
@@ -692,14 +693,15 @@ def make_vad(session: Session) -> VADWorker:
         session.chat("you", text)
         # Stream avatar text per-phrase as it's queued for speech; keeps the
         # transcript in sync even if barge-in cancels mid-reply.
-        session.reply_task = asyncio.create_task(reply_pipeline(
+        # Under the session's speak lock: this turn and a /speak never run pipelines at once.
+        await SPEAK_API.run_reply(session, lambda: asyncio.create_task(reply_pipeline(
             text, LLM, TTS, AGENT.G,
             feat_ring=session.avatar_audio_feat_ring,
             pcm_ring=session.avatar_audio_pcm_ring,
             now_fn=session.now,
             worker=AVATAR_WORKER,
             on_phrase=lambda phrase: session.chat("avatar", phrase),
-        ))
+        )))
 
     vad_cls = VADWorker
     if BACKEND == "tinygrad":
