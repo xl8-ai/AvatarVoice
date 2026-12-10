@@ -85,6 +85,10 @@ class AvatarWorker(threading.Thread):
         # Phrases handed in whose audio is not yet in the rings (queued, or in wav2vec): see tts_pending.
         self._tts_pending = 0
         self._tts_pending_lock = threading.Lock()
+        # Bumped by every start_session / end_session. A loop that began on an older number is over, even if a new
+        # session cleared `_session_end` before the loop looked: it must not go on running on the new session's rings.
+        self._session_gen = 0
+        self._loop_gen = 0
         self._session_ready = threading.Event()
         self._session_end = threading.Event()
         self._shutdown = threading.Event()
@@ -132,7 +136,13 @@ class AvatarWorker(threading.Thread):
 
     def _tts_settled(self, n: int = 1) -> None:
         with self._tts_pending_lock:
+            if self._tts_pending < n:
+                # Every settle must match an earlier submit: a drift here would make /speak wait time out, so say so.
+                log.warning(f"tts_pending would go below zero ({self._tts_pending} - {n}); clamped")
             self._tts_pending = max(0, self._tts_pending - n)
+
+    def _session_over(self) -> bool:
+        return self._session_end.is_set() or self._shutdown.is_set() or self._session_gen != self._loop_gen
 
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
@@ -162,17 +172,26 @@ class AvatarWorker(threading.Thread):
                     self._tts_settled()
             except queue.Empty:
                 pass
+            self._session_gen += 1
+            self._drop_inflight_tts()
             self._session_end.clear()
             self._session_ready.set()
+
+    def _drop_inflight_tts(self) -> None:
+        """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's rings."""
+        with self._sched_lock:
+            self._tts_epoch += 1
 
     def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
         wav2vec on this PCM between blocks and write features+pcm to the rings."""
+        # Count it before it can be taken: the worker thread may dequeue and settle it the moment it is in the queue.
+        with self._tts_pending_lock:
+            self._tts_pending += 1
         try:
             self.tts_in_q.put_nowait((phrase, pcm_16k))
-            with self._tts_pending_lock:
-                self._tts_pending += 1
         except queue.Full:
+            self._tts_settled()
             log.warning("tts_in_q full, dropping phrase")
 
     def barge_in(self, cut_ts: float) -> None:
@@ -232,6 +251,8 @@ class AvatarWorker(threading.Thread):
 
     def end_session(self):
         with self._state_lock:
+            self._session_gen += 1
+            self._drop_inflight_tts()
             self._session_end.set()
             self._session_ready.clear()
             # Drain the out video queue so a blocking put() inside
@@ -285,6 +306,8 @@ class AvatarWorker(threading.Thread):
                 # end_session own both events.
                 with self._state_lock:
                     self._session_ready.clear()
+                    self._loop_gen = self._session_gen
+                    loop_q = self.out_q
                 log.info("avatar worker: new session attached, running loop")
                 try:
                     self._run_loop()
@@ -295,8 +318,9 @@ class AvatarWorker(threading.Thread):
                     log.exception("avatar worker: session loop crashed")
                 finally:
                     # Sentinel for the outbound video track
-                    if self.out_q is not None:
-                        try: self.out_q.put_nowait(None)
+                    # (that session's queue: a new session may already have replaced self.out_q)
+                    if loop_q is not None:
+                        try: loop_q.put_nowait(None)
                         except queue.Full: pass
                     # Clean up GPU memory between sessions so the next one
                     # starts fresh
@@ -624,6 +648,8 @@ class AvatarWorker(threading.Thread):
 
         If a reanchor crossfade is in progress, blend each frame with the
         captured pre-reanchor last frame on a linear alpha ramp (1 → 0)."""
+        if self._session_over():
+            return   # the session this block was made for is over: never put it on the next one's queue
         vid = pixels.squeeze(0).detach().clamp(-1, 1).cpu()
         vid = ((vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0)
         vid = vid.permute(0, 2, 3, 1).contiguous().to(torch.uint8).numpy()   # [k, H, W, 3]
@@ -649,7 +675,7 @@ class AvatarWorker(threading.Thread):
                     self.out_q.put((block_start_ts + i * dt, frame), timeout=0.1)
                     break
                 except queue.Full:
-                    if self._session_end.is_set() or self._shutdown.is_set():
+                    if self._session_over():
                         return
 
     # ----- main loop -----
@@ -752,7 +778,7 @@ class AvatarWorker(threading.Thread):
         pending_pix: torch.Tensor | None = None
         pending_ts: float = 0.0
 
-        while not (self._session_end.is_set() or self._shutdown.is_set()):
+        while not self._session_over():
             t_loop0 = time.perf_counter()
 
             # Flush any pipelined decode from last iter before doing new work

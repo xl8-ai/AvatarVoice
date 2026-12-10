@@ -1,0 +1,140 @@
+"""AvatarWorker's count of phrases whose audio is not in the rings yet (`tts_pending`), and the session hand-over, without a GPU.
+
+The worker module imports torch at the top; the tests only need its plain-Python bookkeeping, so torch and the model modules are
+stubbed. The worker is built without running __init__ and given just the state these methods use.
+"""
+import queue
+import sys
+import threading
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+for name in ("torch", "torch._dynamo", "torch.nn", "torch.nn.functional", "cv2", "inference"):
+    sys.modules.setdefault(name, MagicMock())
+
+from voicechat.avatar_worker import AvatarWorker  # noqa: E402
+
+
+class Ring:
+    def __init__(self):
+        self.write_ts = 0.0
+        self.writes = []
+        self.cuts = []
+
+    def write(self, data, start_ts):
+        self.writes.append((start_ts, len(data)))
+        self.write_ts = start_ts + len(data) / 16000
+
+    def truncate_at(self, ts):
+        self.cuts.append(ts)
+
+
+def make_worker(maxsize=32):
+    w = object.__new__(AvatarWorker)
+    w.tts_in_q = queue.Queue(maxsize=maxsize)
+    w._tts_pending = 0
+    w._tts_pending_lock = threading.Lock()
+    w._sched_lock = threading.Lock()
+    w._state_lock = threading.Lock()
+    w._tts_epoch = 0
+    w._session_gen = 0
+    w._loop_gen = 0
+    w._session_end = threading.Event()
+    w._session_ready = threading.Event()
+    w._shutdown = threading.Event()
+    w.pcm_ring, w.af_ring = Ring(), Ring()
+    w.uv_ring = None
+    w.out_q = queue.Queue()
+    w.playhead = lambda: 0.0
+    return w
+
+
+PCM = np.zeros(640, dtype=np.float32)
+FEATS = np.zeros((1, 512), dtype=np.float32)
+
+
+def test_each_submitted_phrase_counts_until_it_is_scheduled():
+    w = make_worker()
+    for i in range(3):
+        w.submit_tts(f"p{i}", PCM)
+    assert w.tts_pending == 3
+    epoch = w._tts_epoch
+    w._schedule_phrase(epoch, "p0", FEATS, PCM, 1.0, "t")
+    assert w.tts_pending == 2
+
+
+def test_a_phrase_dropped_by_a_barge_in_while_in_wav2vec_is_settled_too():
+    w = make_worker()
+    w.submit_tts("p", PCM)
+    epoch = w._tts_epoch
+    w.tts_in_q.get_nowait()          # the wav2vec thread took it
+    w.barge_in(0.0)                  # the epoch moves on while it is being processed
+    assert w.tts_pending == 1        # still in flight: the thread has not finished it
+    w._schedule_phrase(epoch, "p", FEATS, PCM, 1.0, "t")   # finishes with the old epoch: dropped, not written
+    assert w.tts_pending == 0
+    assert w.pcm_ring.writes == []
+
+
+def test_barge_in_settles_everything_still_queued():
+    w = make_worker()
+    for i in range(4):
+        w.submit_tts(f"p{i}", PCM)
+    w.barge_in(0.0)
+    assert w.tts_pending == 0 and w.tts_in_q.empty()
+
+
+def test_a_full_queue_drops_the_phrase_and_does_not_count_it():
+    w = make_worker(maxsize=2)
+    for i in range(5):
+        w.submit_tts(f"p{i}", PCM)
+    assert w.tts_in_q.qsize() == 2 and w.tts_pending == 2
+
+
+def test_a_phrase_taken_and_settled_before_submit_returns_does_not_leave_the_count_stuck():
+    # The worker thread may take a phrase the moment it is queued. Counting after the put would let its settle run first.
+    w = make_worker()
+    real_put = w.tts_in_q.put_nowait
+
+    def put_and_settle_at_once(item):
+        real_put(item)
+        w.tts_in_q.get_nowait()
+        w._schedule_phrase(w._tts_epoch, item[0], FEATS, PCM, 1.0, "t")
+
+    w.tts_in_q.put_nowait = put_and_settle_at_once
+    w.submit_tts("p", PCM)
+    assert w.tts_pending == 0
+
+
+def test_settling_more_than_was_submitted_is_clamped_and_logged(caplog):
+    w = make_worker()
+    with caplog.at_level("WARNING"):
+        w._tts_settled()
+    assert w.tts_pending == 0 and "below zero" in caplog.text
+
+
+def test_start_session_drops_queued_phrases_and_phrases_in_wav2vec_for_the_old_session():
+    w = make_worker()
+    w.submit_tts("old-queued", PCM)
+    w.submit_tts("old-in-wav2vec", PCM)
+    epoch = w._tts_epoch
+    w.tts_in_q.get_nowait()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    assert w.tts_pending == 1                      # the queued one was settled; the one in wav2vec is still being processed
+    new_pcm = w.pcm_ring
+    w._schedule_phrase(epoch, "old-in-wav2vec", FEATS, PCM, 1.0, "t")
+    assert w.tts_pending == 0 and new_pcm.writes == [], "the old session's audio never reaches the new session's rings"
+
+
+def test_a_loop_that_began_before_a_new_session_took_over_is_over():
+    w = make_worker()
+    w._loop_gen = w._session_gen                    # the loop of the first session
+    assert w._session_over() is False
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    assert w._session_end.is_set() is False        # the new session cleared the flag...
+    assert w._session_over() is True               # ...but the old loop still sees that it is no longer current
+    w._loop_gen = w._session_gen                    # the loop of the new session
+    assert w._session_over() is False
+    w.end_session()
+    assert w._session_over() is True

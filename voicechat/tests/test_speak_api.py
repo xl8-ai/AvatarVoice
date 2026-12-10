@@ -38,15 +38,22 @@ class FakeWorker:
 class Rig:
     """An SpeakApi over fake sessions; `spoken` records every text a reply was started for, in order."""
 
-    def __init__(self, sessions=("s1",), env=None, reply_s=0.0, settle_timeout_s=1.0):
+    def __init__(self, sessions=("s1",), env=None, reply_s=0.0, settle_timeout_s=1.0, active=None):
         self.sessions = {sid: FakeSession(sid) for sid in sessions}
+        # The worker's attached session: by default the newest, as /offer leaves it; a test can say otherwise.
+        self.active = active
         self.worker = FakeWorker()
         self.spoken = []
         self.running = 0
         self.max_running = 0
         self.reply_s = reply_s
         self.env = {"AF_SPEAK_TOKEN": TOKEN} if env is None else env
-        self.api = SpeakApi(self.sessions, lambda: self.worker, lambda w: 0.5, self._start, environ=self.env, settle_timeout_s=settle_timeout_s)
+        self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, environ=self.env, settle_timeout_s=settle_timeout_s)
+
+    def _get_active(self):
+        if self.active is not None:
+            return self.sessions.get(self.active) or FakeSession(self.active)
+        return list(self.sessions.values())[-1] if self.sessions else None
 
     def _start(self, sess, text):
         async def reply():
@@ -279,3 +286,87 @@ def test_sessions_needs_the_token_and_counts():
         r = await c.get("/sessions", headers=AUTH)
         assert await r.json() == {"sessions": 2, "active_session": "s2"}
     with_client(Rig(sessions=("s1", "s2")), body)
+
+
+def test_the_active_session_is_the_one_the_worker_is_attached_to_not_the_last_in_the_dict():
+    # s2 is newer, but the worker is on s1 (s2's offer has not attached yet, or s2 was attached then ended).
+    async def body(c):
+        assert (await post(c, "/speak", {"text": "hi"})).status == 200
+        r = await post(c, "/speak", {"text": "hi", "session_id": "s2"})
+        assert r.status == 409 and (await r.json())["active_session"] == "s1"
+        assert (await (await c.get("/sessions", headers=AUTH)).json())["active_session"] == "s1"
+    rig = Rig(sessions=("s1", "s2"), active="s1")
+    with_client(rig, body)
+    assert rig.spoken == ["hi"]
+
+
+def test_a_session_that_is_no_longer_connected_is_not_active_even_if_it_was_attached():
+    async def body(c):
+        assert (await post(c, "/speak", {"text": "hi"})).status == 409
+        assert (await post(c, "/stop", {})).status == 200      # nothing to stop
+    rig = Rig(sessions=("s1",), active="gone")                  # the worker's session has left the registry
+    with_client(rig, body)
+    assert rig.spoken == []
+
+
+def test_the_api_keeps_its_own_state_and_does_not_write_onto_sessions():
+    rig = Rig()
+
+    async def body(c):
+        await post(c, "/speak", {"text": "a"})
+        await post(c, "/stop", {})
+    with_client(rig, body)
+    assert not any(k.startswith("_speak") or k.startswith("_stop") for k in vars(rig.sessions["s1"]))
+
+
+def test_a_stop_while_a_speak_waits_for_the_previous_reply_means_the_speak_starts_nothing():
+    async def go():
+        rig = Rig(reply_s=5.0)
+        sess = rig.sessions["s1"]
+        sess.reply_task = rig._start(sess, "earlier")
+        await asyncio.sleep(0)
+
+        class Req:
+            headers = AUTH
+            async def json(self):
+                return {"text": "later"}
+
+        speak = asyncio.ensure_future(rig.api.speak(Req()))
+        await asyncio.sleep(0.02)                               # inside the lock, waiting for "earlier"
+
+        class Stop:
+            headers = AUTH
+            async def json(self):
+                return {}
+
+        await rig.api.stop(Stop())                              # cancels "earlier", cuts playback
+        resp = await speak
+        assert rig.spoken == ["earlier"], "the waiting speak did not start after the stop"
+        assert resp.status == 200 and b'"interrupted": true' in resp.body
+    asyncio.run(go())
+
+
+def test_a_later_speak_does_not_run_until_an_earlier_wait_request_has_measured():
+    rig = Rig()
+    sess = rig.sessions["s1"]
+    rig.worker.tts_pending = 1
+
+    async def worker_catches_up():
+        await asyncio.sleep(0.15)
+        sess.avatar_audio_pcm_ring.write_ts = 102.0
+        rig.worker.tts_pending = 0
+
+    async def body(c):
+        catch = asyncio.ensure_future(worker_catches_up())
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "one", "wait": True}))
+        await asyncio.sleep(0.03)
+        second = asyncio.ensure_future(post(c, "/speak", {"text": "two"}))
+        await asyncio.sleep(0.03)
+        assert rig.spoken == ["one"], "two is held back while one is still being measured"
+        out = await (await first).json()
+        await second
+        await catch
+        return out
+    out = with_client(rig, body)
+    assert rig.spoken == ["one", "two"]
+    assert out["playing_for_s"] == 2.5 and out["scheduled"] is True    # 102.0 - (100.0 - 0.5)

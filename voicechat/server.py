@@ -383,7 +383,10 @@ class Session:
     async def close(self):
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
-        if self.worker:
+        global ACTIVE_SESSION
+        # Only the session the worker is attached to may end it: an older session closing late must not end the newer one's.
+        if self.worker and ACTIVE_SESSION is self:
+            ACTIVE_SESSION = None
             self.worker.end_session()
         for t in self._tasks:
             t.cancel()
@@ -714,6 +717,9 @@ def make_vad(session: Session) -> VADWorker:
 # ---------- aiohttp ----------
 PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
+# The session the avatar worker is attached to (set when /offer hands it the worker's rings): the only one that can speak.
+ACTIVE_SESSION: "Session | None" = None
+_SESSION_IDS = __import__("itertools").count(1)
 
 
 class _SayLLM:
@@ -734,7 +740,7 @@ def _start_say(sess, text: str) -> "asyncio.Task":
     ))
 
 
-SPEAK_API = SpeakApi(SESSIONS, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say)
+SPEAK_API = SpeakApi(SESSIONS, lambda: ACTIVE_SESSION, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say)
 
 
 async def index(request):
@@ -905,7 +911,7 @@ async def offer(request):
     # candidates alone are enough and we don't pay ~1 s waiting for STUN.
     pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
     PCS.add(pc)
-    session_id = f"s{len(SESSIONS)+1}"
+    session_id = f"s{next(_SESSION_IDS)}"
     sess = Session(session_id)
     SESSIONS[session_id] = sess
     log.info(f"[{session_id}] new peer connection")
@@ -981,6 +987,8 @@ async def offer(request):
         playhead_fn=lambda: sess.video_playhead,
         on_reanchor=_on_reanchor,
     )
+    global ACTIVE_SESSION
+    ACTIVE_SESSION = sess
 
     # Start VAD/turn detect
     sess.vad = make_vad(sess)

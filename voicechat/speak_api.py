@@ -2,8 +2,9 @@
 
 All three need AF_SPEAK_TOKEN, sent as `Authorization: Bearer <token>`. Without the variable the endpoints are off.
 
-The avatar worker is one process-wide object that writes the rings of the session it was last started on, so only that
-session (the newest) can really speak. A `session_id` that names any other session is refused, not played on the wrong one.
+The avatar worker is one process-wide object that writes the rings of the session it is attached to, so only that session
+(`get_active`, which server.py sets when /offer attaches the worker) can really speak. A `session_id` that names any other
+session is refused, not played on the wrong one.
 
 The module has no heavy imports, so it can be tested with fakes: server.py hands it the live sessions, the worker, and the
 function that starts a reply.
@@ -14,9 +15,20 @@ import asyncio
 import hmac
 import os
 import time
-from typing import Any, Awaitable, Callable
+import weakref
+from typing import Any, Callable, Optional, Protocol
 
 from aiohttp import web
+
+class SpeakSession(Protocol):
+    """What the API needs of a session (server.py's Session has all of it)."""
+    id: str
+    reply_task: Optional["asyncio.Task"]
+    lipsync_offset_s: float
+    avatar_audio_pcm_ring: Any   # .write_ts
+
+    def now(self) -> float: ...
+
 
 # How long /speak with "wait" gives the worker to put the new speech into the rings before it reports a duration.
 SETTLE_TIMEOUT_S = 5.0
@@ -26,6 +38,7 @@ class SpeakApi:
     def __init__(
         self,
         sessions: dict,
+        get_active: Callable[[], Optional[SpeakSession]],
         get_worker: Callable[[], Any],
         playback_delay: Callable[[Any], float],
         start_reply: Callable[[Any, str], "asyncio.Task"],
@@ -33,11 +46,15 @@ class SpeakApi:
         settle_timeout_s: float = SETTLE_TIMEOUT_S,
     ):
         self._sessions = sessions
+        self._get_active = get_active
         self._worker = get_worker
         self._delay = playback_delay
         self._start_reply = start_reply
         self._environ = environ
         self._settle_timeout_s = settle_timeout_s
+        # Per-session state is kept here, not written onto the sessions: one lock (one pipeline at a time) and a count of /stop calls.
+        self._locks: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = weakref.WeakKeyDictionary()
+        self._stops: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
 
     def add_routes(self, app: web.Application) -> None:
         app.router.add_post("/speak", self.speak)
@@ -55,8 +72,9 @@ class SpeakApi:
         return bool(token) and hmac.compare_digest(given.encode(), f"Bearer {token}".encode())
 
     def _active(self):
-        """The session the avatar worker is attached to: the newest."""
-        return list(self._sessions.values())[-1] if self._sessions else None
+        """The session the avatar worker is attached to, if it is still connected."""
+        sess = self._get_active()
+        return sess if sess is not None and self._sessions.get(sess.id) is sess else None
 
     def _pick(self, sid: Any):
         """(session, error response). A given id must be the active session."""
@@ -73,12 +91,11 @@ class SpeakApi:
         if worker is not None:
             worker.barge_in(max(0.0, sess.now() - (self._delay(worker) + sess.lipsync_offset_s)))
 
-    @staticmethod
-    def _lock(sess) -> asyncio.Lock:
+    def _lock(self, sess) -> asyncio.Lock:
         """One lock per session, so two /speak requests cannot both see an idle reply and start overlapping pipelines."""
-        lock = getattr(sess, "_speak_lock", None)
+        lock = self._locks.get(sess)
         if lock is None:
-            lock = sess._speak_lock = asyncio.Lock()
+            lock = self._locks[sess] = asyncio.Lock()
         return lock
 
     async def _wait_scheduled(self, worker) -> bool:
@@ -123,7 +140,11 @@ class SpeakApi:
         if err is not None:
             return err
         interrupt, wait = bool(data.get("interrupt")), bool(data.get("wait"))
+        stops_at_entry = self._stops.get(sess, 0)
+        stopped = lambda: self._stops.get(sess, 0) != stops_at_entry   # a /stop came in after this request did: it cuts this one too
 
+        # The whole request, including the wait for the speech to be scheduled, is under the session's lock: a later /speak
+        # cannot submit or cut audio while this one is still measuring, so its numbers describe its own speech.
         async with self._lock(sess):
             prev = sess.reply_task
             if interrupt:
@@ -134,26 +155,27 @@ class SpeakApi:
             if prev and not prev.done():
                 # Wait for it to finish (or its cancellation to land). A cancel of this request propagates from here.
                 await asyncio.wait({prev})
-            if self._sessions.get(sess.id) is not sess:
-                return web.json_response({"error": "the session closed"}, status=409)
+            if stopped():
+                return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+            if self._active() is not sess:
+                return web.json_response({"error": "the session closed or is no longer the one the avatar is showing"}, status=409)
             task = self._start_reply(sess, text)
             sess.reply_task = task
-
-        if not wait:
-            return web.json_response({"ok": True, "session_id": sess.id})
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.cancelled():
+            if not wait:
+                return web.json_response({"ok": True, "session_id": sess.id})
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+                raise
+            worker = self._worker()
+            settled = await self._wait_scheduled(worker) if worker is not None else True
+            if stopped():
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
-            raise
-        worker = self._worker()
-        settled = True
-        if worker is not None:
-            settled = await self._wait_scheduled(worker)
-        delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
-        playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
-        return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2), "scheduled": settled})
+            delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
+            playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
+            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2), "scheduled": settled})
 
     async def stop(self, request: web.Request) -> web.Response:
         """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued."""
@@ -169,6 +191,8 @@ class SpeakApi:
         sess, err = self._pick(sid if isinstance(sid, str) else None)
         if err is not None:
             return err
+        # Noted first: a /speak already waiting for the previous reply (inside the lock) sees it and starts nothing.
+        self._stops[sess] = self._stops.get(sess, 0) + 1
         task = sess.reply_task
         if task and not task.done():
             task.cancel()

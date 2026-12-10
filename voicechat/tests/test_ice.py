@@ -27,3 +27,21 @@ def test_other_candidates_get_no_twin():
     assert out.count("52.1.2.3") == 1                 # only the one IPv4 UDP host candidate
     assert "a=candidate:92" not in out and "a=candidate:93" not in out and "a=candidate:94" not in out
     assert out.endswith("\r\n")
+
+
+def test_a_host_candidate_that_is_already_public_gets_no_twin():
+    sdp = "\r\n".join(["v=0", "a=candidate:5 1 udp 2130706431 52.9.9.9 40003 typ host", ""])
+    assert add_public_candidates(sdp, "52.1.2.3") == sdp.rstrip("\r\n") + "\r\n"
+    assert "52.1.2.3" not in add_public_candidates(sdp, "52.1.2.3")
+
+
+def test_every_private_range_is_twinned():
+    for ip in ("10.1.2.3", "172.16.0.9", "192.168.1.5"):
+        sdp = f"a=candidate:1 1 udp 2130706431 {ip} 40000 typ host\r\n"
+        assert add_public_candidates(sdp, "52.1.2.3").count("52.1.2.3") == 1, ip
+
+
+def test_a_malformed_candidate_line_is_left_alone_not_a_crash():
+    sdp = "\r\n".join(["a=candidate:1 1 udp notanumber 10.0.0.1 40000 typ host", "a=candidate:2 1 udp 2130706431 10.0.0 40000 typ host", "a=candidate:3 1 udp", ""])
+    out = add_public_candidates(sdp, "52.1.2.3")
+    assert "52.1.2.3" not in out and "a=candidate:3 1 udp" in out

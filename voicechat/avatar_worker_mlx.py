@@ -61,14 +61,16 @@ class MLXAvatarWorker(AvatarWorker):
                     break
                 with self._state_lock:
                     self._session_ready.clear()
+                    self._loop_gen = self._session_gen
+                    loop_q = self.out_q
                 log.info("avatar worker (mlx): new session attached, running loop")
                 try:
                     self._run_loop()
                 except Exception:
                     log.exception("avatar worker (mlx): session loop crashed")
                 finally:
-                    if self.out_q is not None:
-                        try: self.out_q.put_nowait(None)
+                    if loop_q is not None:
+                        try: loop_q.put_nowait(None)
                         except queue.Full: pass
                     torch.mps.empty_cache()
                 log.info("avatar worker (mlx): session ended, back to idle")
@@ -173,7 +175,7 @@ class MLXAvatarWorker(AvatarWorker):
         MAX_DEFER = 162        # ~65 s hard cap
         blocks_since_reanchor = 0
 
-        while not (self._session_end.is_set() or self._shutdown.is_set()):
+        while not self._session_over():
             t_loop0 = time.perf_counter()
             self._drain_tts_queue()
             block_end_ts = next_block_ts + block / 25.0
