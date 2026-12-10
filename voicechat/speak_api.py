@@ -133,7 +133,8 @@ class SpeakApi:
 
         async def watch():
             def intact():
-                return self._stops.get(sess, 0) == stops_at_start and self._active() is sess
+                # A line whose request was retracted ('not scheduled') was never said, even if part of it had reached the rings.
+                return self._stops.get(sess, 0) == stops_at_start and self._active() is sess and not tag.cancelled
             try:
                 # `wait`, not `await task`: awaiting a task directly would cancel it along with this watcher, and could not tell
                 # the reply being cut (nothing to record) from the watcher itself being cancelled (which must propagate).
@@ -159,11 +160,13 @@ class SpeakApi:
 
     def _retract(self, tag) -> None:
         """Take back a request that is being answered 'not scheduled': its phrases still queued are dropped, and what it already wrote into the
-        rings is cut, so the client is not told the line was not scheduled while part of it is heard (and a retry says it twice)."""
-        tag.cancelled = True
+        rings is cut, so the client is not told the line was not scheduled while part of it is heard (and a retry says it twice). Done by the
+        worker in one step under its scheduling lock, so a phrase being scheduled at this very moment cannot slip past."""
         worker = self._worker()
-        if worker is not None and tag.start_ts is not None:
-            worker.barge_in(tag.start_ts)
+        if worker is not None:
+            worker.retract(tag)
+        else:
+            tag.cancelled = True
 
     def _cut_playback(self, sess) -> None:
         worker = self._worker()

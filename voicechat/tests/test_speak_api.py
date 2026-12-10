@@ -35,6 +35,11 @@ class FakeWorker:
     def barge_in(self, cut_ts):
         self.cuts.append(cut_ts)
 
+    def retract(self, tag):
+        tag.cancelled = True
+        if tag.start_ts is not None:
+            self.cuts.append(tag.start_ts)
+
 
 class Rig:
     """An SpeakApi over fake sessions; `spoken` records every text a reply was started for, in order."""
@@ -542,6 +547,17 @@ def test_a_request_answered_not_scheduled_cuts_what_it_had_already_written_into_
         return r.status
     assert with_client(rig2, body2) == 500
     assert rig2.worker.cuts == [7.0]
+
+
+def test_a_line_whose_request_was_retracted_is_never_recorded_as_said():
+    rig = Rig()
+    async def body(c):
+        await post(c, "/speak", {"text": "Hello there."})
+        for tag in rig.tags:
+            tag.cancelled = True           # answered 'not scheduled' meanwhile
+        await asyncio.sleep(0.1)
+    with_client(rig, body)
+    assert rig.recorded == []
 
 
 def test_a_line_is_recorded_for_the_model_only_after_it_has_played_to_the_end():

@@ -231,6 +231,26 @@ def test_the_tag_remembers_where_its_speech_starts():
     assert tag.start_ts == w.pcm_ring.writes[0][0]
 
 
+def test_the_start_is_the_earliest_phrase_and_a_retraction_cuts_the_rings_there_and_drops_what_comes_after():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 5.0)
+    tag = PhraseTag()
+    for text in ("a", "b"):
+        w.submit_tts(text, PCM, tag)
+        phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+        w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    first = w.pcm_ring.writes[0][0]
+    assert tag.start_ts == first, "the second phrase starts later and does not move the start"
+    w.retract(tag)
+    assert tag.cancelled and w.pcm_ring.cuts == [first] and w.af_ring.cuts == [first]
+    w.submit_tts("c", PCM, tag)                     # one more arriving after the retraction
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    before = len(w.pcm_ring.writes)
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    assert len(w.pcm_ring.writes) == before
+
+
 def test_a_new_session_starts_with_no_fade_left_over_from_the_previous_avatar():
     w = make_worker()
     w._reanchor_fade_remaining = 20

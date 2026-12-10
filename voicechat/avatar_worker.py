@@ -257,6 +257,19 @@ class AvatarWorker(threading.Thread):
             self._tts_settled(failed=True, owner=owner)
             log.warning("tts_in_q full, dropping phrase")
 
+    def retract(self, owner) -> None:
+        """Take back one request's speech (it was answered 'not scheduled'): mark its tag cancelled and cut the rings at where it starts, in one
+        step under the lock phrases are scheduled under. A phrase being scheduled at this moment either wrote before this (and is cut here,
+        because `start_ts` was set in the same critical section as its write) or comes after it and sees `cancelled` and is dropped."""
+        with self._sched_lock:
+            owner.cancelled = True
+            if owner.start_ts is not None:
+                if self.pcm_ring is not None:
+                    self.pcm_ring.truncate_at(owner.start_ts)
+                if self.af_ring is not None:
+                    self.af_ring.truncate_at(owner.start_ts)
+        log.info(f"avatar worker: retracted a request's speech from {owner.start_ts}")
+
     def barge_in(self, cut_ts: float) -> None:
         """Stop the avatar talking now (called on the user's start-of-speech).
 
