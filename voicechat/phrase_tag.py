@@ -20,6 +20,8 @@ class PhraseTag:
         # Where in the audio ring this request's speech starts (the earliest phrase scheduled), so a request that has to be retracted can cut
         # exactly what it wrote. None until something has been scheduled.
         self.start_ts: float | None = None
+        # The session whose clock `start_ts` is on (set with it): a retraction after a session change must not cut the new session's rings.
+        self.session_gen: int | None = None
 
     @property
     def done(self) -> bool:

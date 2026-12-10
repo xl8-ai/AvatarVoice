@@ -263,7 +263,9 @@ class AvatarWorker(threading.Thread):
         because `start_ts` was set in the same critical section as its write) or comes after it and sees `cancelled` and is dropped."""
         with self._sched_lock:
             owner.cancelled = True
-            if owner.start_ts is not None:
+            # `start_ts` is on the clock of the session the speech was scheduled in: after a session change there is nothing of it to cut, and
+            # a cut at that time would land on the new session's rings.
+            if owner.start_ts is not None and getattr(owner, "session_gen", self._session_gen) == self._session_gen:
                 if self.pcm_ring is not None:
                     self.pcm_ring.truncate_at(owner.start_ts)
                 if self.af_ring is not None:
@@ -319,6 +321,18 @@ class AvatarWorker(threading.Thread):
         now = getattr(self, "now", None)
         return max(getattr(self, "gen_horizon", 0.0), self.playhead(), now() if now is not None else 0.0)
 
+    def _arm_reanchor_fade(self) -> bool:
+        """Arm the crossfade after a reanchor, for the session this loop belongs to: the check and the writes are one critical section with
+        `start_session`'s reset of the fade state, so an old loop cannot re-arm a fade after the new session cleared it. Returns whether it was
+        armed (the `on_reanchor` callback is then called by the caller, outside the lock)."""
+        with self._sched_lock:
+            if self._session_over():
+                return False
+            if self._last_emitted_frame is not None:
+                self._fade_anchor = self._last_emitted_frame.copy()
+            self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+            return True
+
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""
         t = self.now() - self.RELEASE_MARGIN_S
@@ -355,6 +369,7 @@ class AvatarWorker(threading.Thread):
                 if owner is not None:
                     owner.end_ts = max(owner.end_ts, self.pcm_ring.write_ts)   # where this request's speech ends
                     owner.start_ts = target_ts if owner.start_ts is None else min(owner.start_ts, target_ts)
+                    owner.session_gen = self._session_gen   # the session whose clock `start_ts` is on
                 scheduled = ok = True
         finally:
             # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;
@@ -967,12 +982,7 @@ class AvatarWorker(threading.Thread):
                     # old one, and a fade armed now would blend the old avatar into the new session's first frames.
                     # The check and the writes are one critical section with `start_session` (which clears the fade state under the same lock),
                     # so an old loop can never re-arm a fade after the new session has cleared it. The callback runs outside the lock.
-                    with self._sched_lock:
-                        armed = not self._session_over()
-                        if armed:
-                            if self._last_emitted_frame is not None:
-                                self._fade_anchor = self._last_emitted_frame.copy()
-                            self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+                    armed = self._arm_reanchor_fade()
                     if armed:
                         log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
                                  f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")

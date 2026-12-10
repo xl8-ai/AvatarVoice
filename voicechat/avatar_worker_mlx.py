@@ -182,15 +182,14 @@ class MLXAvatarWorker(AvatarWorker):
                 s.reset(1)
                 x_t = s.prime(self._feats(window_start_ts, clip), pipe.r_s, self._noise(clip))
                 mx.eval(x_t, s.kv_cache)
-                if self._last_emitted_frame is not None:
-                    self._fade_anchor = self._last_emitted_frame.copy()
-                self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
-                log.info(f"avatar worker (mlx): reanchored @ gen_t={gen_t} "
-                         f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
-                if self.on_reanchor is not None:
-                    try: self.on_reanchor()
-                    except Exception:
-                        log.exception("on_reanchor callback failed")
+                armed = self._arm_reanchor_fade()
+                if armed:
+                    log.info(f"avatar worker (mlx): reanchored @ gen_t={gen_t} "
+                             f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
+                    if self.on_reanchor is not None:
+                        try: self.on_reanchor()
+                        except Exception:
+                            log.exception("on_reanchor callback failed")
                 blocks_since_reanchor = 0
                 gen_t = clip
                 start_pos = gen_t - 2

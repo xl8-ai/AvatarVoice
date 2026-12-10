@@ -260,6 +260,47 @@ def test_the_start_is_the_earliest_phrase_and_a_retraction_cuts_the_rings_there_
     assert len(w.pcm_ring.writes) == before
 
 
+def test_the_reanchor_fade_is_armed_for_the_current_session_and_never_by_a_replaced_loop():
+    for cls in (None, _MLX):                       # the CUDA loop and the MLX loop share the one helper
+        w = make_worker(cls=cls)
+        w.REANCHOR_FADE_FRAMES = 25
+        w._last_emitted_frame = np.zeros((2, 2, 3), np.uint8)
+        w._fade_anchor, w._reanchor_fade_remaining = None, 0
+        w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+        w._loop_gen = w._session_gen                # this loop belongs to the current session
+        w._last_emitted_frame = np.zeros((2, 2, 3), np.uint8)
+        assert w._arm_reanchor_fade() is True
+        assert w._reanchor_fade_remaining == 25 and w._fade_anchor is not None
+        w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)   # a new session replaces it
+        w._last_emitted_frame = np.zeros((2, 2, 3), np.uint8)
+        assert w._arm_reanchor_fade() is False, "the old loop's last iteration"
+        assert w._reanchor_fade_remaining == 0 and w._fade_anchor is None
+
+
+def test_retract_cuts_only_the_session_the_speech_was_scheduled_in_and_copes_with_nothing_scheduled_or_no_rings():
+    from voicechat.phrase_tag import PhraseTag
+    w = make_worker()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 5.0)
+    tag = PhraseTag()
+    w.submit_tts("a", PCM, tag)
+    phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
+    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+    new_pcm, new_af = Ring(), Ring()
+    w.start_session(uv_ring=None, af_ring=new_af, pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 1.0)   # a new session before the retract
+    w.retract(tag)
+    assert tag.cancelled and new_pcm.cuts == [] and new_af.cuts == [], "a cut at the old session's time would land on the new session's rings"
+
+    nothing = PhraseTag()                           # nothing was scheduled: nothing to cut
+    w.retract(nothing)
+    assert nothing.cancelled and new_pcm.cuts == []
+
+    w.pcm_ring = w.af_ring = None                   # no rings (no session attached yet)
+    scheduled = PhraseTag()
+    scheduled.start_ts, scheduled.session_gen = 3.0, w._session_gen
+    w.retract(scheduled)
+    assert scheduled.cancelled
+
+
 def test_a_new_session_starts_with_no_fade_left_over_from_the_previous_avatar():
     w = make_worker()
     w._reanchor_fade_remaining = 20
@@ -548,27 +589,41 @@ def test_a_phrase_that_fails_after_its_features_were_written_takes_them_back():
     assert w.tts_pending == 0 and w.tts_failed == 1
 
 
+class _WatchedLock:
+    """A lock that says when someone is trying to take it, so a test can wait for that (a positive event) instead of sleeping."""
+    def __init__(self):
+        self._real = threading.Lock()
+        self.someone_is_waiting = threading.Event()
+
+    def __enter__(self):
+        if self._real.locked():
+            self.someone_is_waiting.set()
+        self._real.acquire()
+        return self
+
+    def __exit__(self, *a):
+        self._real.release()
+
+
 def test_a_phrase_cannot_be_written_onto_a_session_that_started_while_it_was_in_wav2vec():
-    import threading
     w = make_worker()
+    w._sched_lock = _WatchedLock()
     old_pcm = w.pcm_ring
     new_pcm = Ring()
     w.submit_tts("old", PCM)
     phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()      # the old session's phrase is in wav2vec (stamped with the old epoch)
     # hold the scheduling lock as `_schedule_phrase` would while it checks and writes, and start the new session meanwhile
-    started = threading.Event()
     done = threading.Event()
 
     def start():
-        started.set()
         w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
         done.set()
 
     with w._sched_lock:
         t = threading.Thread(target=start)
         t.start()
-        started.wait(1)
-        assert not done.wait(0.1), "the new session's rings do not arrive while a phrase is being checked and written"
+        assert w._sched_lock.someone_is_waiting.wait(5), "start_session tried to take the scheduling lock"
+        assert w.pcm_ring is old_pcm and not done.is_set(), "the new session's rings do not arrive while a phrase is being checked and written"
     t.join(2)
     w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
     assert new_pcm.writes == [] and old_pcm.writes == [], "the old phrase was dropped: not written onto the new session's rings"
