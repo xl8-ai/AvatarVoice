@@ -198,7 +198,11 @@ class AvatarWorker(threading.Thread):
             log.exception(f"[{tag}] phrase processing failed")
             self._tts_settled()
             return
-        self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag)
+        try:
+            self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag)   # settles the phrase itself, even when it raises
+        except Exception:
+            # A failure writing the rings must not end the wav2vec thread (no later phrase would be voiced) or the session loop.
+            log.exception(f"[{tag}] scheduling the phrase failed")
 
     def _drop_inflight_tts(self) -> None:
         """A new epoch: phrases still in wav2vec for the session that ended are dropped when they finish, not written onto the next session's rings."""
@@ -264,18 +268,23 @@ class AvatarWorker(threading.Thread):
         """Write a wav2vec'd phrase into the rings at the start of the next block the
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
-        with self._sched_lock:
-            if epoch != self._tts_epoch:
-                log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
-                self._tts_settled()
-                return
-            horizon = getattr(self, "gen_horizon", self.playhead())
-            target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
-            self.af_ring.write(feats_np, start_ts=target_ts)
-            self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+        scheduled = False
+        try:
+            with self._sched_lock:
+                if epoch != self._tts_epoch:
+                    log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                    return
+                horizon = getattr(self, "gen_horizon", self.playhead())
+                target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
+                self.af_ring.write(feats_np, start_ts=target_ts)
+                self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+                scheduled = True
+        finally:
+            # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once.
             self._tts_settled()
-        log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
-                 f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
+        if scheduled:
+            log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
+                     f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
     def end_session(self):
         with self._state_lock:

@@ -45,3 +45,9 @@ def test_a_malformed_candidate_line_is_left_alone_not_a_crash():
     sdp = "\r\n".join(["a=candidate:1 1 udp notanumber 10.0.0.1 40000 typ host", "a=candidate:2 1 udp 2130706431 10.0.0 40000 typ host", "a=candidate:3 1 udp", ""])
     out = add_public_candidates(sdp, "52.1.2.3")
     assert "52.1.2.3" not in out and "a=candidate:3 1 udp" in out
+
+
+def test_loopback_and_link_local_host_candidates_get_no_twin():
+    for ip in ("127.0.0.1", "127.8.8.8", "169.254.10.20", "0.0.0.0"):
+        sdp = f"a=candidate:1 1 udp 2130706431 {ip} 40000 typ host\r\n"
+        assert "52.1.2.3" not in add_public_candidates(sdp, "52.1.2.3"), ip

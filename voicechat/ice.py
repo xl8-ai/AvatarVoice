@@ -35,4 +35,5 @@ def _is_private_ipv4_udp_host(parts: list) -> bool:
         addr = ipaddress.ip_address(parts[4])
     except ValueError:
         return False
-    return addr.version == 4 and addr.is_private
+    # Loopback and link-local addresses are private too, but they are not a NAT'd host address: a public twin would point nowhere.
+    return addr.version == 4 and addr.is_private and not addr.is_loopback and not addr.is_link_local and not addr.is_unspecified

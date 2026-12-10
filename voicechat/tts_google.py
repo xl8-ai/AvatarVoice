@@ -94,7 +94,8 @@ class GoogleTTS:
             body["audioConfig"]["speakingRate"] = self._rate
         res = await self._post(URL, {"x-goog-api-key": self._key}, body)
         audio = pcm_from_wav(base64.b64decode(res.get("audioContent", "")))
-        if len(text) <= 80:
+        # An empty answer is not kept: the next request asks again instead of staying silent until restart.
+        if len(text) <= 80 and audio.size:
             if len(self._cache) >= 200:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = audio

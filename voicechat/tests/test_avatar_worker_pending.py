@@ -283,3 +283,32 @@ def test_a_new_session_moves_the_generation_before_it_replaces_any_session_state
     w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=new_q, now_fn=lambda: 0.0)
     assert seen["over_when_state_is_replaced"] is True
     assert w._loop_q is old_q, "the running loop keeps its own session's queue until the next loop starts"
+
+
+def test_an_error_writing_the_rings_settles_the_phrase_and_does_not_escape_the_handler():
+    w = make_worker()
+
+    class BrokenRing(Ring):
+        def write(self, data, start_ts):
+            raise RuntimeError("ring write failed")
+
+    w.pcm_ring = BrokenRing()
+    w.submit_tts("p", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")      # must not raise: the wav2vec thread has to carry on
+    assert w.tts_pending == 0
+    # and a later phrase still goes through
+    w.pcm_ring = Ring()
+    w.submit_tts("q", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1
+
+
+def test_schedule_phrase_itself_settles_when_the_write_raises():
+    w = make_worker()
+    w.af_ring.write = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    w.submit_tts("p", PCM)
+    with pytest.raises(RuntimeError):
+        w._schedule_phrase(w._tts_epoch, "p", FEATS, PCM, 1.0, "t")
+    assert w.tts_pending == 0

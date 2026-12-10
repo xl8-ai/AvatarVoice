@@ -91,14 +91,18 @@ class SpeakApi:
         sees it and neither starts nor reports its speech as scheduled."""
         self._stops[sess] = self._stops.get(sess, 0) + 1
 
-    async def run_reply(self, sess, start: Callable[[], "asyncio.Task"]) -> None:
+    async def run_reply(self, sess, start: Callable[[], "asyncio.Task"]) -> bool:
         """Start a reply that is not a /speak (the visitor's turn) under the same session lock, so the two never run pipelines at once:
-        it waits for the reply in progress to finish, then starts and records its own."""
+        it waits for the reply in progress to finish, then starts and records its own. Returns False, starting nothing, when the session
+        is no longer the one the avatar is showing by then (it closed while this waited, and a newer one may have the worker)."""
         async with self._lock(sess):
             prev = sess.reply_task
             if prev and not prev.done():
                 await asyncio.wait({prev})
+            if self._active() is not sess:
+                return False
             sess.reply_task = start()
+            return True
 
     def _cut_playback(self, sess) -> None:
         worker = self._worker()

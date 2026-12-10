@@ -26,7 +26,8 @@ log = logging.getLogger("af-reply")
 
 
 import re as _re
-_SPEAKABLE = _re.compile(r"[A-Za-z0-9]")
+# Any letter or digit in any script (Korean, Japanese, Chinese, Cyrillic, ... as well as Latin); punctuation and emoji alone are not speakable.
+_SPEAKABLE = _re.compile(r"[^\W_]")
 # Strip emoji + pictographic symbols before TTS. Phonon ignores them, but
 # other TTS engines sometimes vocalize the emoji name ("sparkle emoji"),
 # which is never what you want in a voice chat. Coverage: Misc Symbols

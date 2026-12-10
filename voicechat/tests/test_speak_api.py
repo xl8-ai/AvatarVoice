@@ -420,3 +420,23 @@ def test_a_voice_turn_waits_for_the_reply_in_progress_under_the_same_lock():
         assert rig.spoken == ["speak", "voice turn"]
         assert rig.max_running == 1, "the two pipelines never ran at once"
     asyncio.run(go())
+
+
+def test_a_voice_turn_whose_session_stopped_being_active_while_it_waited_starts_nothing():
+    async def go():
+        rig = Rig(sessions=("s1", "s2"), reply_s=0.05, active="s1")
+        sess = rig.sessions["s1"]
+        sess.reply_task = rig._start(sess, "earlier")
+        await asyncio.sleep(0)
+        waiting = asyncio.ensure_future(rig.api.run_reply(sess, lambda: rig._start(sess, "late voice turn")))
+        await asyncio.sleep(0.01)
+        rig.active = "s2"                       # the session closed and a newer /offer took the worker
+        started = await waiting
+        assert started is False
+        assert rig.spoken == ["earlier"]
+        # and when it is still the active one, it starts and says so
+        rig.active = "s1"
+        assert await rig.api.run_reply(sess, lambda: rig._start(sess, "now")) is True
+        await sess.reply_task
+        assert rig.spoken == ["earlier", "now"]
+    asyncio.run(go())

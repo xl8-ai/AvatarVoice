@@ -166,3 +166,24 @@ def test_chirp_voices_get_no_speaking_rate_and_the_others_do():
     asyncio.run(run())
     assert "speakingRate" not in bodies[0]["audioConfig"]
     assert bodies[1]["audioConfig"]["speakingRate"] == 1.0
+
+
+def test_an_empty_answer_is_not_cached_so_the_next_request_asks_again():
+    answers = [{}, {"audioContent": base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()}]
+    calls = []
+
+    async def post(url, headers, body):
+        calls.append(body["input"]["text"])
+        return answers.pop(0)
+
+    tts = GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=post)
+
+    async def run():
+        first = await tts.synth("I see.")
+        second = await tts.synth("I see.")
+        third = await tts.synth("I see.")           # now cached
+        return first.size, second.size, third.size
+
+    sizes = asyncio.run(run())
+    assert sizes[0] == 0 and sizes[1] > 0 and sizes[2] == sizes[1]
+    assert calls == ["I see.", "I see."]
