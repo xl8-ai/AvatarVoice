@@ -84,3 +84,18 @@ def test_retiring_with_nothing_attached_or_no_model_is_fine_and_a_finished_reply
         await retire_previous_session(active, None)
         assert active.get() is None
     asyncio.run(go())
+
+
+def test_offer_retires_the_previous_session_only_after_its_request_is_read_and_with_nothing_awaited_before_the_attach():
+    """The order inside `/offer`, pinned in its source (the handler needs the models to run): a failed request must leave the live visitor
+    attached, so the retire comes after the body is read, and straight into the worker's `start_session` and the attach."""
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "server.py").read_text()
+    body = src[src.index("async def offer(request):"):src.index("def _trim_ice_candidates")]
+    read = body.index("await request.json()")
+    retire = body.index("await retire_previous_session(")
+    start = body.index("AVATAR_WORKER.start_session(")
+    attach = body.index("ACTIVE.attach(sess)")
+    assert read < retire < start < attach
+    assert body.count("retire_previous_session(") == 1
+    assert "await " not in body[retire + len("await retire_previous_session(ACTIVE, LLM)"):attach], "nothing is awaited between the retire and the attach"

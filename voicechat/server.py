@@ -902,10 +902,6 @@ async def set_avatar(request):
 async def offer(request):
     init_singletons()
 
-    # Detach the previous session, cancel its reply and only then reset the conversation (see `retire_previous_session` for why this order).
-    # It also clears the model's history if that session did not close cleanly (crash, abandoned tab): a fresh conversation per /offer.
-    await retire_previous_session(ACTIVE, LLM)
-
     await stop_prewarm(request.app)
     params = await request.json()
     offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
@@ -981,8 +977,11 @@ async def offer(request):
     def _on_reanchor():
         try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
         except Exception: pass
-    # The previous reply was already cancelled at the top of this function (before LLM.reset()) to prevent
-    # in-flight replies from capturing the new generation and appending to the new session's history.
+    # Only now, when the request has been read and the new peer exists, is the previous session retired: detached, its reply cancelled and
+    # waited for, then the conversation reset (see `retire_previous_session` for why in that order). A request that fails before this point
+    # leaves the visitor who is live untouched. Nothing awaits between this and the attach below, apart from that bounded wait.
+    # It also clears the model's history if that session did not close cleanly (crash, abandoned tab): a fresh conversation per /offer.
+    await retire_previous_session(ACTIVE, LLM)
     AVATAR_WORKER.start_session(
         uv_ring=sess.user_video_ring,
         af_ring=sess.avatar_audio_feat_ring,
