@@ -1,0 +1,183 @@
+"""HTTP endpoints that let an outside program (a demo agent) make the avatar talk: /speak, /stop and /sessions.
+
+All three need AF_SPEAK_TOKEN, sent as `Authorization: Bearer <token>`. Without the variable the endpoints are off.
+
+The avatar worker is one process-wide object that writes the rings of the session it was last started on, so only that
+session (the newest) can really speak. A `session_id` that names any other session is refused, not played on the wrong one.
+
+The module has no heavy imports, so it can be tested with fakes: server.py hands it the live sessions, the worker, and the
+function that starts a reply.
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import os
+import time
+from typing import Any, Awaitable, Callable
+
+from aiohttp import web
+
+# How long /speak with "wait" gives the worker to put the new speech into the rings before it reports a duration.
+SETTLE_TIMEOUT_S = 5.0
+
+
+class SpeakApi:
+    def __init__(
+        self,
+        sessions: dict,
+        get_worker: Callable[[], Any],
+        playback_delay: Callable[[Any], float],
+        start_reply: Callable[[Any, str], "asyncio.Task"],
+        environ: Any = os.environ,
+        settle_timeout_s: float = SETTLE_TIMEOUT_S,
+    ):
+        self._sessions = sessions
+        self._worker = get_worker
+        self._delay = playback_delay
+        self._start_reply = start_reply
+        self._environ = environ
+        self._settle_timeout_s = settle_timeout_s
+
+    def add_routes(self, app: web.Application) -> None:
+        app.router.add_post("/speak", self.speak)
+        app.router.add_post("/stop", self.stop)
+        app.router.add_get("/sessions", self.sessions)
+
+    # ----- helpers -----
+
+    def _token(self) -> str:
+        return self._environ.get("AF_SPEAK_TOKEN", "")
+
+    def _authorised(self, request: web.Request) -> bool:
+        token = self._token()
+        given = request.headers.get("Authorization", "")
+        return bool(token) and hmac.compare_digest(given.encode(), f"Bearer {token}".encode())
+
+    def _active(self):
+        """The session the avatar worker is attached to: the newest."""
+        return list(self._sessions.values())[-1] if self._sessions else None
+
+    def _pick(self, sid: Any):
+        """(session, error response). A given id must be the active session."""
+        active = self._active()
+        if active is None:
+            return None, web.json_response({"error": "no active session"}, status=409)
+        if sid is not None and sid != active.id:
+            why = "no such session" if sid not in self._sessions else "not the session the avatar is showing"
+            return None, web.json_response({"error": why, "active_session": active.id}, status=409)
+        return active, None
+
+    def _cut_playback(self, sess) -> None:
+        worker = self._worker()
+        if worker is not None:
+            worker.barge_in(max(0.0, sess.now() - (self._delay(worker) + sess.lipsync_offset_s)))
+
+    @staticmethod
+    def _lock(sess) -> asyncio.Lock:
+        """One lock per session, so two /speak requests cannot both see an idle reply and start overlapping pipelines."""
+        lock = getattr(sess, "_speak_lock", None)
+        if lock is None:
+            lock = sess._speak_lock = asyncio.Lock()
+        return lock
+
+    async def _wait_scheduled(self, worker) -> bool:
+        """Wait until the worker has put everything submitted into the rings (it does so after the reply task returns)."""
+        deadline = time.monotonic() + self._settle_timeout_s
+        while getattr(worker, "tts_pending", 0) > 0:
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.02)
+        return True
+
+    # ----- endpoints -----
+
+    async def speak(self, request: web.Request) -> web.Response:
+        """POST /speak {"text": "...", "session_id": optional, "interrupt": optional bool, "wait": optional bool}
+
+        Makes the avatar say `text` (an outside program writes the words; the avatar only voices them). Without `interrupt`,
+        speech that is still playing finishes first. With `interrupt`, what is playing or queued is cut first.
+        With "wait": true the reply comes once the speech is in the rings, with `playing_for_s` (how long the avatar still
+        talks) and `interrupted` (a visitor or a later request cut it first).
+        """
+        if not self._token():
+            return web.json_response({"error": "speak endpoint disabled (set AF_SPEAK_TOKEN)"}, status=404)
+        if not self._authorised(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"error": 'expected JSON {"text": ...}'}, status=400)
+        if not isinstance(data, dict):
+            return web.json_response({"error": 'expected a JSON object {"text": ...}'}, status=400)
+        text = data.get("text")
+        if not isinstance(text, str):
+            return web.json_response({"error": "text must be a string"}, status=400)
+        text = text.strip()
+        if not text:
+            return web.json_response({"error": "empty text"}, status=400)
+        sid = data.get("session_id")
+        if sid is not None and not isinstance(sid, str):
+            return web.json_response({"error": "session_id must be a string"}, status=400)
+        sess, err = self._pick(sid)
+        if err is not None:
+            return err
+        interrupt, wait = bool(data.get("interrupt")), bool(data.get("wait"))
+
+        async with self._lock(sess):
+            prev = sess.reply_task
+            if interrupt:
+                if prev and not prev.done():
+                    prev.cancel()
+                # Cut what is playing and queued too: the reply task ends once the speech is handed over, long before it has played.
+                self._cut_playback(sess)
+            if prev and not prev.done():
+                # Wait for it to finish (or its cancellation to land). A cancel of this request propagates from here.
+                await asyncio.wait({prev})
+            if self._sessions.get(sess.id) is not sess:
+                return web.json_response({"error": "the session closed"}, status=409)
+            task = self._start_reply(sess, text)
+            sess.reply_task = task
+
+        if not wait:
+            return web.json_response({"ok": True, "session_id": sess.id})
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
+            raise
+        worker = self._worker()
+        settled = True
+        if worker is not None:
+            settled = await self._wait_scheduled(worker)
+        delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
+        playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
+        return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2), "scheduled": settled})
+
+    async def stop(self, request: web.Request) -> web.Response:
+        """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued."""
+        if not self._authorised(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        sid = data.get("session_id") if isinstance(data, dict) else None
+        if self._active() is None:
+            return web.json_response({"ok": True, "session_id": None})
+        sess, err = self._pick(sid if isinstance(sid, str) else None)
+        if err is not None:
+            return err
+        task = sess.reply_task
+        if task and not task.done():
+            task.cancel()
+        self._cut_playback(sess)
+        return web.json_response({"ok": True, "session_id": sess.id})
+
+    async def sessions(self, request: web.Request) -> web.Response:
+        """GET /sessions: how many browser sessions are connected, and which one the avatar is showing."""
+        if not self._authorised(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        active = self._active()
+        return web.json_response({"sessions": len(self._sessions), "active_session": active.id if active else None})

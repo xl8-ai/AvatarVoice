@@ -58,3 +58,95 @@ def test_repeated_short_phrases_are_synthesised_once():
 
     asyncio.run(run())
     assert calls == ["I see.", "Good question."]
+
+
+def _post_counting(calls):
+    async def post(url, headers, body):
+        calls.append((body["voice"]["name"], body["input"]["text"]))
+        return {"audioContent": base64.b64encode(wav(np.ones(2400, dtype="<i2") * 500)).decode()}
+    return post
+
+
+def test_cache_is_per_voice_skips_long_text_and_is_bounded():
+    calls = []
+    tts = GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=_post_counting(calls))
+
+    async def run():
+        await tts.synth("Hello.")
+        tts.set_voice("en-US-Chirp3-HD-Charon")
+        await tts.synth("Hello.")                      # another voice: not the cached audio of the first
+        await tts.synth("Hello.")
+        long = "x" * 81
+        await tts.synth(long)
+        await tts.synth(long)                          # over 80 characters: never kept
+        return long
+
+    long = asyncio.run(run())
+    assert calls == [("en-US-Chirp3-HD-Aoede", "Hello."), ("en-US-Chirp3-HD-Charon", "Hello."), ("en-US-Chirp3-HD-Charon", long), ("en-US-Chirp3-HD-Charon", long)]
+
+    calls.clear()
+
+    async def many():
+        for i in range(250):
+            await tts.synth(f"line {i}")
+        n_before = len(calls)
+        await tts.synth("line 249")                    # newest: still cached
+        newest_cached = len(calls) == n_before
+        await tts.synth("line 0")                      # oldest: evicted, so synthesised again
+        return len(tts._cache), newest_cached, len(calls) == n_before + 1
+
+    size, newest_cached, oldest_evicted = asyncio.run(many())
+    assert size <= 200 and newest_cached and oldest_evicted
+
+
+def test_an_empty_answer_gives_no_audio_without_raising():
+    async def post(url, headers, body):
+        return {}
+
+    tts = GoogleTTS(voice="en-US-Chirp3-HD-Aoede", api_key="k", post=post)
+
+    async def run():
+        return [c async for c in tts.stream("x")]
+
+    assert asyncio.run(run()) == []
+
+
+def test_pcm_from_wav_handles_headerless_and_odd_data():
+    raw = np.asarray([0, 16384], dtype="<i2").tobytes()
+    assert np.allclose(pcm_from_wav(raw), [0, 0.5])                    # no RIFF header: the bytes are the samples
+    assert np.allclose(pcm_from_wav(raw + b"\x01"), [0, 0.5])          # an odd trailing byte is dropped
+    assert pcm_from_wav(b"RIFF" + b"\x00" * 8).size == 0               # a header with no data chunk: nothing, not a crash
+    assert pcm_from_wav(b"").size == 0
+
+
+def test_chirp_voice_swap_keeps_the_language_and_changes_the_speaker():
+    from voicechat.tts_google import chirp_voice_for
+
+    assert chirp_voice_for("ko-KR-Chirp3-HD-Aoede", "male") == "ko-KR-Chirp3-HD-Charon"
+    assert chirp_voice_for("ko-KR-Chirp3-HD-Charon", "female") == "ko-KR-Chirp3-HD-Aoede"
+    assert chirp_voice_for("en-US-Chirp3-HD-Aoede", "female") == "en-US-Chirp3-HD-Aoede"
+    assert chirp_voice_for("Chirp", "male") == "Chirp-Charon"          # no dash to split on: the whole name is the head
+    assert chirp_voice_for("some-phonon-voice", "male") is None        # not a Chirp voice: the caller uses the Phonon defaults
+    assert chirp_voice_for(None, "male") is None and chirp_voice_for("", "female") is None
+
+
+def test_make_tts_picks_the_backend_from_the_environment(monkeypatch):
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "ptts", types.ModuleType("ptts"))   # the bundled model is not needed to choose
+    from voicechat import tts as tts_module
+
+    class FakePhonon:
+        pass
+
+    monkeypatch.setattr(tts_module, "PhononTTS", FakePhonon)
+    monkeypatch.delenv("AF_TTS_BACKEND", raising=False)
+    assert isinstance(tts_module.make_tts(), FakePhonon)
+    monkeypatch.setenv("AF_TTS_BACKEND", "google")
+    monkeypatch.setenv("GOOGLE_TTS_API_KEY", "k")
+    assert isinstance(tts_module.make_tts(), GoogleTTS)
+    monkeypatch.setenv("AF_TTS_BACKEND", "Google")                       # case does not matter
+    assert isinstance(tts_module.make_tts(), GoogleTTS)
+    monkeypatch.setenv("AF_TTS_BACKEND", "phonon")
+    assert isinstance(tts_module.make_tts(), FakePhonon)

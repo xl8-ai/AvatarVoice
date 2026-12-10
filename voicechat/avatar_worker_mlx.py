@@ -141,6 +141,7 @@ class MLXAvatarWorker(AvatarWorker):
                 self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec")
             except Exception:
                 log.exception("[wav2vec] phrase processing failed")
+                self._tts_settled()
 
     def _emit(self, pixels: torch.Tensor, block_start_ts: float):
         self._emit_pixel_block(pixels.unsqueeze(0).float(), block_start_ts)

@@ -58,6 +58,9 @@ from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
+from voicechat.speak_api import SpeakApi
+from voicechat.ice import add_public_candidates
+from voicechat.tts_google import chirp_voice_for
 from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
@@ -720,42 +723,8 @@ class _SayLLM:
         yield self.text
 
 
-async def speak(request):
-    """POST /speak {"text": "...", "session_id": optional, "interrupt": optional bool}
-
-    Makes the avatar say `text` (an outside program such as a demo agent writes the words;
-    the avatar only voices them). Needs AF_SPEAK_TOKEN: send it as `Authorization: Bearer <token>`.
-    Without that variable the endpoint is off. Without session_id the newest session speaks.
-    Without interrupt, speech that is still playing finishes first.
-    With "wait": true the reply comes once the text is queued, with `playing_for_s` (how long the avatar still talks)
-    and `interrupted` (a visitor cut in first).
-    """
-    token = os.environ.get("AF_SPEAK_TOKEN")
-    if not token:
-        return web.json_response({"error": "speak endpoint disabled (set AF_SPEAK_TOKEN)"}, status=404)
-    if request.headers.get("Authorization", "") != f"Bearer {token}":
-        return web.json_response({"error": "unauthorized"}, status=401)
-    try:
-        data = await request.json()
-        text = str(data.get("text", "")).strip()
-    except Exception:
-        return web.json_response({"error": "expected JSON {\"text\": ...}"}, status=400)
-    if not text:
-        return web.json_response({"error": "empty text"}, status=400)
-    sid = data.get("session_id")
-    sess = SESSIONS.get(sid) if sid else (list(SESSIONS.values())[-1] if SESSIONS else None)
-    if sess is None:
-        return web.json_response({"error": "no active session"}, status=409)
-    prev = sess.reply_task
-    if prev and not prev.done():
-        if data.get("interrupt"):
-            prev.cancel()
-            if AVATAR_WORKER is not None:
-                AVATAR_WORKER.barge_in(max(0.0, sess.now() - (_playback_delay(AVATAR_WORKER) + sess.lipsync_offset_s)))
-        else:
-            try: await asyncio.shield(prev)
-            except BaseException: pass
-    sess.reply_task = asyncio.create_task(reply_pipeline(
+def _start_say(sess, text: str) -> "asyncio.Task":
+    return asyncio.create_task(reply_pipeline(
         text, _SayLLM(text), TTS, AGENT.G,
         feat_ring=sess.avatar_audio_feat_ring,
         pcm_ring=sess.avatar_audio_pcm_ring,
@@ -763,50 +732,9 @@ async def speak(request):
         worker=AVATAR_WORKER,
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
     ))
-    if not data.get("wait"):
-        return web.json_response({"ok": True, "session_id": sess.id})
-    # Wait until the text is queued, then say how long it still plays: TTS runs faster than
-    # realtime, so the pipeline finishes long before the avatar has finished talking.
-    task = sess.reply_task
-    try:
-        await asyncio.shield(task)
-    except asyncio.CancelledError:
-        if task.cancelled():
-            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
-        raise
-    delay = (_playback_delay(AVATAR_WORKER) if AVATAR_WORKER is not None else 0.0) + sess.lipsync_offset_s
-    playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
-    return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2)})
 
 
-
-async def stop_speaking(request):
-    """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued (same bearer token as /speak)."""
-    token = os.environ.get("AF_SPEAK_TOKEN")
-    if not token or request.headers.get("Authorization", "") != f"Bearer {token}":
-        return web.json_response({"error": "unauthorized"}, status=401)
-    try:
-        data = await request.json()
-    except Exception:
-        data = {}
-    sid = data.get("session_id") if isinstance(data, dict) else None
-    sess = SESSIONS.get(sid) if sid else (list(SESSIONS.values())[-1] if SESSIONS else None)
-    if sess is None:
-        return web.json_response({"ok": True, "session_id": None})
-    task = sess.reply_task
-    if task and not task.done():
-        task.cancel()
-    if AVATAR_WORKER is not None:
-        AVATAR_WORKER.barge_in(max(0.0, sess.now() - (_playback_delay(AVATAR_WORKER) + sess.lipsync_offset_s)))
-    return web.json_response({"ok": True, "session_id": sess.id})
-
-
-async def sessions_status(request):
-    """GET /sessions: how many browser sessions are connected (same bearer token as /speak)."""
-    token = os.environ.get("AF_SPEAK_TOKEN")
-    if not token or request.headers.get("Authorization", "") != f"Bearer {token}":
-        return web.json_response({"error": "unauthorized"}, status=401)
-    return web.json_response({"sessions": len(SESSIONS)})
+SPEAK_API = SpeakApi(SESSIONS, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say)
 
 
 async def index(request):
@@ -950,13 +878,9 @@ async def set_avatar(request):
     LLM.reset()   # fresh conversation with the new persona
     # Match TTS voice to gender so the avatar sounds plausible.
     if TTS is not None:
-        if hasattr(TTS, "voice") and "Chirp" in str(TTS.voice):
-            # Google voices keep their language: swap only the speaker (Charon: male, Aoede: female).
-            head = str(TTS.voice).rsplit("-", 1)[0]
-            voice = f"{head}-{'Charon' if gender == 'male' else 'Aoede'}"
-        else:
-            voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
-                     else PhononTTS.DEFAULT_VOICE_FEMALE)
+        # Google voices keep their language (only the speaker changes); otherwise the Phonon default for the gender.
+        voice = chirp_voice_for(getattr(TTS, "voice", None), gender) or (
+            PhononTTS.DEFAULT_VOICE_MALE if gender == "male" else PhononTTS.DEFAULT_VOICE_FEMALE)
         TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
                       "name": display_name, "gender": gender}
@@ -973,6 +897,7 @@ async def offer(request):
     if LLM is not None:
         LLM.reset()
 
+    await stop_prewarm(request.app)
     params = await request.json()
     offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
 
@@ -1100,38 +1025,24 @@ def _trim_ice_candidates(sdp: str) -> str:
 
 
 def _add_public_candidates(sdp: str) -> str:
-    """Behind a 1:1 NAT (an EC2 instance) the server only knows its private address, which a browser
-    elsewhere cannot reach. With AF_PUBLIC_IP set, add a candidate with that address for every
-    private IPv4 host candidate (the NAT keeps the port)."""
+    """AF_PUBLIC_IP: see voicechat.ice.add_public_candidates."""
     public = os.environ.get("AF_PUBLIC_IP", "").strip()
-    if not public:
-        return sdp
-    out = []
-    for line in sdp.splitlines():
-        out.append(line)
-        parts = line.split(" ")
-        # a=candidate:<foundation> <component> <proto> <priority> <ip> <port> typ host
-        if line.startswith("a=candidate:") and len(parts) >= 8 and parts[2].lower() == "udp" and parts[6] == "typ" and parts[7] == "host" and parts[4].count(".") == 3:
-            pub = list(parts)
-            pub[0] = "a=candidate:" + "9" + parts[0][len("a=candidate:"):]
-            pub[3] = str(max(1, int(parts[3]) - 1))
-            pub[4] = public
-            out.append(" ".join(pub))
-    log.info(f"ICE: advertising public address {public}")
-    return "\r\n".join(out) + "\r\n"
+    if public:
+        log.info(f"ICE: advertising public address {public}")
+    return add_public_candidates(sdp, public)
 
 
 async def prewarm_session(app):
     """AF_PREWARM=1: run one throwaway session right after start-up, so the first visitor does not wait
-    for the avatar's first-session priming (about 45 s on a fresh start). Stops at once if a real session
-    connects meanwhile."""
+    for the avatar's first-session priming (about 45 s on a fresh start). A visitor who connects meanwhile
+    ends it first (`stop_prewarm`, called by /offer before the worker is handed to the visitor's session)."""
     if os.environ.get("AF_PREWARM", "0") != "1" or AVATAR_WORKER is None:
         return
 
     async def go():
         w = AVATAR_WORKER
         t0 = time.monotonic()
-        while not w.warmup_done():
+        while not w.warmup_done:           # a property, not a method
             await asyncio.sleep(0.5)
         if SESSIONS:
             return
@@ -1139,19 +1050,30 @@ async def prewarm_session(app):
         sess.worker = w
         w.start_session(uv_ring=sess.user_video_ring, af_ring=sess.avatar_audio_feat_ring, pcm_ring=sess.avatar_audio_pcm_ring,
                         out_q=sess.out_video_q, now_fn=sess.now, playhead_fn=lambda: sess.video_playhead)
-        w.submit_tts("warm-up", np.zeros(16000 * 3, dtype=np.float32))
-        frames = 0
-        while frames < 75 and time.monotonic() - t0 < 180 and not SESSIONS:
-            try:
-                sess.out_video_q.get_nowait()
-                frames += 1
-            except queue.Empty:
-                await asyncio.sleep(0.05)
-        if not SESSIONS:
+        try:
+            w.submit_tts("warm-up", np.zeros(16000 * 3, dtype=np.float32))
+            frames = 0
+            while frames < 75 and time.monotonic() - t0 < 180:
+                try:
+                    sess.out_video_q.get_nowait()
+                    frames += 1
+                except queue.Empty:
+                    await asyncio.sleep(0.05)
+            log.info(f"prewarm session done: {frames} frames in {time.monotonic() - t0:.1f}s")
+        finally:
+            # Whatever ended it (done, a visitor arriving, shutdown): give the worker back, so the next session starts on its own clock.
             w.end_session()
-        log.info(f"prewarm session done: {frames} frames in {time.monotonic() - t0:.1f}s")
 
     app["prewarm"] = asyncio.create_task(go())
+
+
+async def stop_prewarm(app):
+    """End the prewarm session, if one is running, and wait until the worker has been given back."""
+    task = app.get("prewarm")
+    if task is not None and not task.done():
+        task.cancel()
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def preload_tts(app):
@@ -1198,9 +1120,7 @@ def main():
     app.router.add_get("/thumb/{id}", thumb)
     app.router.add_post("/set-avatar", set_avatar)
     app.router.add_post("/offer", offer)
-    app.router.add_post("/speak", speak)
-    app.router.add_post("/stop", stop_speaking)
-    app.router.add_get("/sessions", sessions_status)
+    SPEAK_API.add_routes(app)
     app.on_startup.append(prewarm_session)
     app.on_startup.append(preload_tts)
     app.on_shutdown.append(on_shutdown)

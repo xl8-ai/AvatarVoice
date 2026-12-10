@@ -82,6 +82,9 @@ class AvatarWorker(threading.Thread):
         # TTS -> wav2vec work queue — reply_pipeline posts (text, pcm_f32_16k) items here
         # and worker handles the wav2vec batch itself so no cross-thread GPU contention.
         self.tts_in_q: "queue.Queue" = queue.Queue(maxsize=32)
+        # Phrases handed in whose audio is not yet in the rings (queued, or in wav2vec): see tts_pending.
+        self._tts_pending = 0
+        self._tts_pending_lock = threading.Lock()
         self._session_ready = threading.Event()
         self._session_end = threading.Event()
         self._shutdown = threading.Event()
@@ -120,6 +123,17 @@ class AvatarWorker(threading.Thread):
     def warmup_done(self) -> bool:
         return self._warmup_done.is_set()
 
+    @property
+    def tts_pending(self) -> int:
+        """Phrases submitted whose audio has not been scheduled into the rings yet (or dropped by a barge-in). Zero means the rings
+        hold everything submitted, so `pcm_ring.write_ts` is the end of the speech."""
+        with self._tts_pending_lock:
+            return self._tts_pending
+
+    def _tts_settled(self, n: int = 1) -> None:
+        with self._tts_pending_lock:
+            self._tts_pending = max(0, self._tts_pending - n)
+
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
         with self._state_lock:
@@ -143,7 +157,9 @@ class AvatarWorker(threading.Thread):
             self.block_time_ewma = 0.3
             # Drain any stale tts items from a previous session
             try:
-                while True: self.tts_in_q.get_nowait()
+                while True:
+                    self.tts_in_q.get_nowait()
+                    self._tts_settled()
             except queue.Empty:
                 pass
             self._session_end.clear()
@@ -154,6 +170,8 @@ class AvatarWorker(threading.Thread):
         wav2vec on this PCM between blocks and write features+pcm to the rings."""
         try:
             self.tts_in_q.put_nowait((phrase, pcm_16k))
+            with self._tts_pending_lock:
+                self._tts_pending += 1
         except queue.Full:
             log.warning("tts_in_q full, dropping phrase")
 
@@ -172,6 +190,7 @@ class AvatarWorker(threading.Thread):
                 try:
                     self.tts_in_q.get_nowait()
                     dropped += 1
+                    self._tts_settled()
                 except queue.Empty:
                     break
             cut_s = max(0.0, self.pcm_ring.write_ts - cut_ts) if self.pcm_ring is not None else 0.0
@@ -201,11 +220,13 @@ class AvatarWorker(threading.Thread):
         with self._sched_lock:
             if epoch != self._tts_epoch:
                 log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                self._tts_settled()
                 return
             horizon = getattr(self, "gen_horizon", self.playhead())
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+            self._tts_settled()
         log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                  f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
@@ -541,6 +562,7 @@ class AvatarWorker(threading.Thread):
                 self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread")
             except Exception:
                 log.exception("[wav2vec-thread] phrase processing failed")
+                self._tts_settled()
 
     def _drain_tts_queue(self):
         """Legacy in-thread wav2vec drain. No longer called — the dedicated

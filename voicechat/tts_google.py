@@ -29,6 +29,15 @@ def language_of(voice: str) -> str:
     return "-".join(parts[:2]) if len(parts) >= 2 else "en-US"
 
 
+def chirp_voice_for(voice, gender: str) -> str | None:
+    """The same Chirp voice family with the speaker for `gender` (Charon: male, Aoede: female), or None when `voice` is not a Chirp voice.
+    'ko-KR-Chirp3-HD-Aoede', 'male' -> 'ko-KR-Chirp3-HD-Charon'. Google voices keep their language."""
+    if not voice or "Chirp" not in str(voice):
+        return None
+    head = str(voice).rsplit("-", 1)[0]
+    return f"{head}-{'Charon' if gender == 'male' else 'Aoede'}"
+
+
 def pcm_from_wav(data: bytes) -> np.ndarray:
     """Float32 samples from a LINEAR16 response (Google prepends a WAV header)."""
     if data[:4] == b"RIFF":
