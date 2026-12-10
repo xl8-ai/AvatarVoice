@@ -180,3 +180,82 @@ def test_a_reply_that_will_not_stop_does_not_hang_the_offer_and_one_that_is_alre
         await retire_previous_session(active, llm2, wait_s=0.05)
         llm2.reset.assert_called_once()
     asyncio.run(go())
+
+
+def test_two_offers_at_once_take_the_worker_one_at_a_time_and_the_second_retires_the_first():
+    async def go():
+        active, events = ActiveSession(), []
+        old = _old_session_with_a_reply()
+        release = asyncio.Event()
+
+        async def slow():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)                   # takes a moment to unwind: the window the race needs
+                raise
+
+        started = asyncio.Event()
+
+        async def runner():
+            started.set()
+            await slow()
+
+        old.reply_task = asyncio.get_running_loop().create_task(runner())
+        await started.wait()
+        active.attach(old)
+
+        class Llm:
+            def reset(self):
+                events.append("reset")
+
+        class Worker:
+            def start_session(self, **kw):
+                events.append(f"start {kw['name']}")
+
+        class Named:
+            reply_task = None
+
+            def __init__(self, name):
+                self.name = name
+
+        def build(name):
+            async def build_session(request):
+                return Named(name), {"name": name}
+            return build_session
+
+        async def read_request():
+            return None
+
+        a = asyncio.ensure_future(hand_over(active, Llm(), Worker(), read_request, build("A")))
+        await asyncio.sleep(0.01)                           # A is now waiting for the old reply to unwind
+        b = asyncio.ensure_future(hand_over(active, Llm(), Worker(), read_request, build("B")))
+        await asyncio.gather(a, b)
+        assert active.get().name == "B", "the later offer holds the worker in the end"
+        assert events == ["reset", "start A", "reset", "start B"], events      # A completed (reset, start, attach) before B began to retire A
+    asyncio.run(go())
+
+
+def test_a_session_that_was_built_but_could_not_be_attached_is_discarded():
+    async def go():
+        active, discarded = ActiveSession(), []
+        live = _old_session_with_a_reply()
+        active.attach(live)
+
+        class Worker:
+            def start_session(self, **kw):
+                raise RuntimeError("worker refused")
+
+        async def read_request():
+            return None
+
+        def build_session(request):
+            return "new", {}
+
+        async def discard(sess):
+            discarded.append(sess)
+
+        with pytest.raises(RuntimeError):
+            await hand_over(active, MagicMock(), Worker(), read_request, build_session, discard)
+        assert discarded == ["new"]
+    asyncio.run(go())

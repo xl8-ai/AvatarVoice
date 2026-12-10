@@ -995,7 +995,18 @@ async def offer(request):
     # The previous session is retired only once the request has been read and the new peer exists (`hand_over`): a request that fails
     # before that leaves the visitor who is live untouched.
     built = {}
-    sess = await hand_over(ACTIVE, LLM, AVATAR_WORKER, read_request, build_session)
+    async def discard(never_attached):
+        """A session that was built and could not be attached: take it out of the registries and close its peer."""
+        SESSIONS.pop(never_attached.id, None)
+        pc_ = built.get("pc")
+        if pc_ is not None:
+            PCS.discard(pc_)
+            try: await pc_.close()
+            except Exception: pass
+        try: await never_attached.close()
+        except Exception: pass
+
+    sess = await hand_over(ACTIVE, LLM, AVATAR_WORKER, read_request, build_session, discard)
     pc, offer_desc = built["pc"], built["offer_desc"]
 
     # Start VAD/turn detect

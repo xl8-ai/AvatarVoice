@@ -10,6 +10,15 @@ class ActiveSession:
 
     def __init__(self) -> None:
         self.current: Optional[Any] = None
+        self._lock: Optional[asyncio.Lock] = None
+        self._lock_loop = None
+
+    def hand_over_lock(self) -> asyncio.Lock:
+        """The lock that lets one /offer at a time take over the worker (made when first needed, in the running event loop)."""
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock, self._lock_loop = asyncio.Lock(), loop
+        return self._lock
 
     def attach(self, sess) -> None:
         self.current = sess
@@ -67,17 +76,28 @@ async def retire_previous_session(active: ActiveSession, llm, wait_s: float = 2.
         llm.reset()
 
 
-async def hand_over(active: ActiveSession, llm, worker, read_request, build_session):
+async def hand_over(active: ActiveSession, llm, worker, read_request, build_session, discard=None):
     """The order of a new /offer, in one place: read the request, build the new session (both can fail: then nothing has been touched and the
     visitor who is live stays attached), and only then retire the previous session, give the worker the new one's rings and attach it.
-    `build_session(request)` returns the session and the keyword arguments for `worker.start_session`. Nothing is awaited between the retire and
-    the attach apart from the retire's own bounded wait. Returns the new session."""
+    `build_session(request)` returns the session and the keyword arguments for `worker.start_session`. The retire, the worker's start and the
+    attach happen one /offer at a time (`active.hand_over_lock()`): a second /offer arriving while the first waits for the old reply would
+    otherwise find nothing attached, take the worker, and be overwritten by the first when it resumed, leaving a connected session that is
+    never retired. If the retire or the worker's start fails, `discard(sess)` (awaited if it returns an awaitable) is called for the session
+    that was built and never attached, so it does not linger. Returns the new session."""
     request = await read_request()
     built = build_session(request)
     if asyncio.iscoroutine(built):
         built = await built
     sess, start_kwargs = built
-    await retire_previous_session(active, llm)
-    worker.start_session(**start_kwargs)
-    active.attach(sess)
+    async with active.hand_over_lock():
+        try:
+            await retire_previous_session(active, llm)
+            worker.start_session(**start_kwargs)
+            active.attach(sess)
+        except BaseException:
+            if discard is not None:
+                gone = discard(sess)
+                if asyncio.iscoroutine(gone):
+                    await gone
+            raise
     return sess
