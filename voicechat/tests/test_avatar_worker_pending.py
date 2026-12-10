@@ -610,26 +610,86 @@ class _WatchedLock:
         self._real.release()
 
 
-def test_a_phrase_cannot_be_written_onto_a_session_that_started_while_it_was_in_wav2vec():
+def test_a_phrase_being_scheduled_while_a_session_starts_is_written_to_the_old_rings_or_dropped_never_to_the_new_ones():
     w = make_worker()
     w._sched_lock = _WatchedLock()
     old_pcm = w.pcm_ring
     new_pcm = Ring()
     w.submit_tts("old", PCM)
     phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()      # the old session's phrase is in wav2vec (stamped with the old epoch)
-    # hold the scheduling lock as `_schedule_phrase` would while it checks and writes, and start the new session meanwhile
-    done = threading.Event()
+    done_schedule, done_start = threading.Event(), threading.Event()
+
+    def schedule():
+        w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
+        done_schedule.set()
 
     def start():
         w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
-        done.set()
+        done_start.set()
 
-    with w._sched_lock:
-        t = threading.Thread(target=start)
-        t.start()
-        assert w._sched_lock.someone_is_waiting.wait(5), "start_session tried to take the scheduling lock"
-        assert w.pcm_ring is old_pcm and not done.is_set(), "the new session's rings do not arrive while a phrase is being checked and written"
-    t.join(2)
-    w._schedule_phrase(epoch, phrase, FEATS, pcm, 1.0, "t", owner)
-    assert new_pcm.writes == [] and old_pcm.writes == [], "the old phrase was dropped: not written onto the new session's rings"
-    assert w.tts_pending == 0
+    with w._sched_lock:                                       # held, as a phrase being checked and written would hold it
+        scheduler = threading.Thread(target=schedule)
+        starter = threading.Thread(target=start)
+        scheduler.start()
+        assert w._sched_lock.someone_is_waiting.wait(5), "the scheduler is waiting for the lock"
+        w._sched_lock.someone_is_waiting.clear()
+        starter.start()
+        assert w._sched_lock.someone_is_waiting.wait(5), "start_session is waiting for the lock too"
+        assert w.pcm_ring is old_pcm and not done_start.is_set(), "the new session's rings do not arrive while the lock is held"
+    scheduler.join(5)
+    starter.join(5)
+    assert done_schedule.is_set() and done_start.is_set(), "both finished"
+    assert new_pcm.writes == [], "nothing was written onto the new session's rings"
+    assert w.tts_pending == 0, "the phrase was settled, written to the old rings or dropped"
+
+
+def test_the_cuda_wav2vec_loop_schedules_a_phrase_and_survives_a_failing_one():
+    w = make_worker()
+    w.device = "cuda:0"
+    w.af = MagicMock()
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+    encoded = MagicMock()
+    encoded.__getitem__.return_value.float.return_value.cpu.return_value.numpy.return_value = FEATS
+    calls = {"n": 0}
+
+    def inference(audio, seq_len):
+        calls["n"] += 1
+        if calls["n"] == 2:                       # call 1 is the thread's own warm-up; call 2 is the first phrase: it fails
+            raise RuntimeError("encoder failed")
+        return encoded
+
+    w.af.audio_encoder.inference.side_effect = inference
+    t = threading.Thread(target=w._wav2vec_loop, daemon=True)
+    t.start()
+    try:
+        w.submit_tts("bad", PCM)
+        deadline = threading.Event()
+        for _ in range(500):
+            if w.tts_pending == 0:
+                break
+            deadline.wait(0.01)
+        assert w.tts_pending == 0 and w.tts_failed == 1, "the failing phrase is settled as failed"
+        assert t.is_alive(), "and the loop carries on"
+        w.submit_tts("good", PCM)
+        for _ in range(500):
+            if w.tts_pending == 0 and w.pcm_ring.writes:
+                break
+            deadline.wait(0.01)
+        assert w.tts_pending == 0 and len(w.pcm_ring.writes) == 1, "the next phrase reaches the rings"
+    finally:
+        w._shutdown.set()
+        t.join(5)
+    assert not t.is_alive()
+
+
+def test_a_replaced_loop_does_not_fold_its_last_block_into_the_new_sessions_timing():
+    for cls in (None, _MLX):
+        w = make_worker(cls=cls)
+        w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+        w._loop_gen = w._session_gen
+        w._note_compute_time(1.0)
+        assert w.block_time_ewma > 0.3, "the current session's blocks count"
+        w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: 0.0)
+        assert w.block_time_ewma == 0.3
+        w._note_compute_time(5.0)                   # the old loop's last iteration
+        assert w.block_time_ewma == 0.3, "the new session keeps its own starting average"

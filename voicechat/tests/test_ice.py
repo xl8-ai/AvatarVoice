@@ -51,3 +51,14 @@ def test_loopback_and_link_local_host_candidates_get_no_twin():
     for ip in ("127.0.0.1", "127.8.8.8", "169.254.10.20", "0.0.0.0"):
         sdp = f"a=candidate:1 1 udp 2130706431 {ip} 40000 typ host\r\n"
         assert "52.1.2.3" not in add_public_candidates(sdp, "52.1.2.3"), ip
+
+
+def test_the_twin_priority_never_drops_below_one_and_the_output_uses_crlf_whatever_the_input_used():
+    sdp = "a=candidate:1 1 udp 1 10.0.3.7 40000 typ host\n"
+    out = add_public_candidates(sdp, "52.1.2.3")
+    twin = [l for l in out.split("\r\n") if "52.1.2.3" in l][0].split(" ")
+    assert twin[3] == "1", "max(1, priority - 1), not 0"
+    assert "\n" not in out.replace("\r\n", ""), "line endings are normalised to CRLF"
+    assert out.endswith("\r\n")
+    v6 = "a=candidate:2 1 udp 2130706431 fe80::1 40001 typ host\n"
+    assert add_public_candidates(v6, "52.1.2.3") == "a=candidate:2 1 udp 2130706431 fe80::1 40001 typ host\r\n"

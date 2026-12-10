@@ -211,10 +211,7 @@ class MLXAvatarWorker(AvatarWorker):
 
             next_block_ts = max(block_end_ts, self.now())
             self._publish_progress(next_block_ts)
-            if compute_time > self.block_time_ewma:
-                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
-            else:
-                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
+            self._note_compute_time(compute_time)
             lead = next_block_ts - self.now()
             if lead > 0.0 and not self._session_over():
                 time.sleep(min(lead, 0.4))

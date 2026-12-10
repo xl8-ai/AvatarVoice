@@ -1073,6 +1073,7 @@ async def on_shutdown(app):
     task = app.get("preload_tts")
     if task is not None and not task.done():
         task.cancel()
+    await stop_prewarm(app)   # the throwaway session is not in SESSIONS: give the worker back here
     await asyncio.gather(*[s.close() for s in SESSIONS.values()], return_exceptions=True)
     await asyncio.gather(*[pc.close() for pc in PCS], return_exceptions=True)
     SESSIONS.clear(); PCS.clear()

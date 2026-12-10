@@ -186,6 +186,9 @@ class AvatarWorker(threading.Thread):
                 self._reanchor_fade_remaining = 0
                 self._fade_anchor = None
                 self._last_emitted_frame = None
+                # The block-time average starts again with the session (it sets the playback delay): reset together with what the old loop's
+                # last iteration is kept from writing (`_note_compute_time`, same lock).
+                self.block_time_ewma = 0.3
                 self._drop_inflight_tts_locked()
             self.out_q = out_q
             # Optional: called from this thread each time a reanchor fires,
@@ -195,7 +198,6 @@ class AvatarWorker(threading.Thread):
             # this to compute a self-tuning playback delay: delay ≈ this * 1.2.
             # Fast-rise (~2 blocks) to recover quickly from a spike; slow-decay
             # (~15 blocks) so we don't shrink the buffer before the spike passes.
-            self.block_time_ewma = 0.3
             self._session_end.clear()
             self._session_ready.set()
 
@@ -332,6 +334,18 @@ class AvatarWorker(threading.Thread):
                 self._fade_anchor = self._last_emitted_frame.copy()
             self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
             return True
+
+    def _note_compute_time(self, compute_time: float) -> None:
+        """Fold one block's compute time into the average that sets the playback delay: not by a loop whose session has been replaced (the new
+        session reset the average, and must not inherit the old avatar's timing). Check and write are one step under `_sched_lock`, where
+        `start_session` resets it."""
+        with self._sched_lock:
+            if self._session_over():
+                return
+            if compute_time > self.block_time_ewma:
+                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
+            else:
+                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
 
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""
@@ -1050,10 +1064,7 @@ class AvatarWorker(threading.Thread):
             # delay knob wants to know how long the model actually takes,
             # not how long we spent idle keeping pace.
             compute_time = time.perf_counter() - t_loop0
-            if compute_time > self.block_time_ewma:
-                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
-            else:
-                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
+            self._note_compute_time(compute_time)
             # If we got ahead of wall-clock, sleep so the queue doesn't buffer
             # "future" frames (would make audio playback trail further behind).
             lead = next_block_ts - self.now()
