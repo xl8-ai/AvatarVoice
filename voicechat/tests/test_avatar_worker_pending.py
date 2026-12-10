@@ -399,3 +399,19 @@ def test_the_end_of_a_requests_speech_is_recorded_as_it_is_scheduled():
     phrase, pcm, epoch, owner = w.tts_in_q.get_nowait()
     w._handle_tts_item(phrase, pcm, epoch, owner, lambda p_, n: FEATS, "t")
     assert tag.end_ts == pytest.approx(w.pcm_ring.write_ts) and tag.end_ts > 0
+
+
+def test_the_epoch_moves_only_after_the_new_sessions_rings_are_in_place():
+    w = make_worker()
+    new_pcm = Ring()
+    seen = {}
+    real = w._drop_inflight_tts
+
+    def spy():
+        seen["rings_replaced_first"] = w.pcm_ring is new_pcm
+        seen["gen_moved_first"] = w._session_gen == 1
+        real()
+
+    w._drop_inflight_tts = spy
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=new_pcm, out_q=queue.Queue(), now_fn=lambda: 0.0)
+    assert seen == {"rings_replaced_first": True, "gen_moved_first": True}

@@ -979,6 +979,10 @@ async def offer(request):
     def _on_reanchor():
         try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
         except Exception: pass
+    # The session being replaced stops speaking: a reply pipeline of its own still running would otherwise submit phrases that land on this one's rings.
+    previous = ACTIVE.get()
+    if previous is not None and previous.reply_task and not previous.reply_task.done():
+        previous.reply_task.cancel()
     AVATAR_WORKER.start_session(
         uv_ring=sess.user_video_ring,
         af_ring=sess.avatar_audio_feat_ring,

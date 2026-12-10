@@ -166,7 +166,6 @@ class AvatarWorker(threading.Thread):
             # First of all: from here on, a loop (or an emitter) still running for the previous session sees that its session is
             # over, before any of the session's state is replaced under it.
             self._session_gen += 1
-            self._drop_inflight_tts()
             self.uv_ring = uv_ring
             self.af_ring = af_ring
             self.pcm_ring = pcm_ring
@@ -192,6 +191,10 @@ class AvatarWorker(threading.Thread):
                     self._tts_settled(owner=item[3])
             except queue.Empty:
                 pass
+            # Only now that the new session's rings are in place: a phrase submitted from here on is stamped with the new epoch and belongs
+            # to the new session; one submitted earlier (stamped with the old epoch) is dropped when it finishes. (Bumping before replacing
+            # the rings would let a phrase stamped "new" be scheduled onto the old rings, or the new ones, depending on timing.)
+            self._drop_inflight_tts()
             self._session_end.clear()
             self._session_ready.set()
 
