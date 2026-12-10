@@ -197,3 +197,15 @@ def test_a_reply_that_finishes_after_the_conversation_was_reset_is_not_added_to_
     client._client.stream = lambda *a, **k: Fine()
     asyncio.run(turn())
     assert [m["content"] for m in client.history] == ["hello", "fine"], "an ordinary turn afterwards is recorded"
+
+
+def test_a_line_whose_place_is_the_front_of_a_trimmed_history_is_dropped_not_put_before_the_first_user_turn(client):
+    client.history = [{"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"}]
+    client.trimmed = 2                                      # two earlier messages were trimmed away
+    client.note_spoken("old", (client.generation, 2))       # its place is the very front of what is left
+    assert [m["content"] for m in client.history] == ["q2", "a2"], "the history still starts with the user"
+    # at the very start of a conversation (nothing trimmed) the presenter may speak first
+    client.reset()
+    client.history.append({"role": "user", "content": "hello"})
+    client.note_spoken("Hi, I am Demi.", (client.generation, 0))
+    assert client.history[0] == {"role": "assistant", "content": "Hi, I am Demi."}

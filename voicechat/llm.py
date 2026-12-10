@@ -96,6 +96,8 @@ class VLLMClient:
             if pos < 0:
                 return
             pos = min(pos, len(self.history))
+            if pos == 0 and self.trimmed > 0 and self.history and self.history[0]["role"] == "user":
+                return   # its place was at the trimmed-away front: an assistant turn first would leave the history starting with the model
         else:
             pos = len(self.history)
         self._spoken = [m for m in self._spoken if any(m is h for h in self.history)]

@@ -59,7 +59,7 @@ from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
-from voicechat.session_state import ActiveSession, barge_in_worker, release_session
+from voicechat.session_state import retire_previous_session, ActiveSession, barge_in_worker, release_session
 from voicechat.prewarm import start_prewarm, stop_prewarm
 from voicechat.ice import add_public_candidates
 from voicechat.tts_google import GoogleTTS, read_phrases, voice_after_avatar_switch
@@ -902,18 +902,9 @@ async def set_avatar(request):
 async def offer(request):
     init_singletons()
 
-    # Cancel the previous reply first, before resetting history: a reply that
-    # enters stream() after the reset would capture the new generation and
-    # incorrectly append to the new session's history.
-    previous = ACTIVE.get()
-    if previous is not None and previous.reply_task and not previous.reply_task.done():
-        previous.reply_task.cancel()
-
-    # Belt-and-suspenders: also clear LLM history here. If the previous
-    # session didn't close cleanly (crash, abandoned tab, etc.) sess.close()
-    # may not have run; this guarantees fresh conversation per /offer.
-    if LLM is not None:
-        LLM.reset()
+    # Detach the previous session, cancel its reply and only then reset the conversation (see `retire_previous_session` for why this order).
+    # It also clears the model's history if that session did not close cleanly (crash, abandoned tab): a fresh conversation per /offer.
+    await retire_previous_session(ACTIVE, LLM)
 
     await stop_prewarm(request.app)
     params = await request.json()

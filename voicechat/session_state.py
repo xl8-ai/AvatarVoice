@@ -1,6 +1,7 @@
 """Which browser session the avatar worker belongs to, and what closing a session may touch. No heavy imports (testable without the models)."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 
@@ -41,3 +42,26 @@ def barge_in_worker(active: ActiveSession, sess, worker):
     """The worker to cut when `sess`'s visitor starts speaking, or None. Only the session the worker is attached to may cut it: an older
     session still listening (its peer connection not yet closed) would otherwise drop the new session's queued speech."""
     return worker if worker is not None and active.get() is sess else None
+
+
+async def retire_previous_session(active: ActiveSession, llm, wait_s: float = 2.0) -> None:
+    """What a new /offer does about the session the worker is attached to, in the one order that is safe:
+
+    1. Detach it first. From here nothing may start speech for it: `/speak`, its visitor's turn (`run_reply`) and its barge-in all check that
+       the session is the active one, and during the awaits a new /offer still has ahead of it (reading the request, the peer setup) it would
+       otherwise still be.
+    2. Cancel its reply and wait for the task to be over (bounded), so no reply of the old session is still running.
+    3. Only then reset the model's conversation: a reply that started after the reset would take the new generation and write into the new
+       session's history.
+    Everything here happens before the caller's first await of its own."""
+    previous = active.get()
+    task = None
+    if previous is not None:
+        active.attach(None)
+        task = previous.reply_task
+        if task is not None and not task.done():
+            task.cancel()
+    if task is not None and not task.done():
+        await asyncio.wait({task}, timeout=wait_s)
+    if llm is not None:
+        llm.reset()
