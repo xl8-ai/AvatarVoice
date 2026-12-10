@@ -314,7 +314,10 @@ class AvatarWorker(threading.Thread):
         """The earliest time speech may be scheduled at: the start of the next block to be generated, and never behind what is already playing. Right after a
         session attaches, the horizon is still the playhead at attach time (the primer has not finished), which playback has passed by the time the
         first phrase is ready: writing there would lose the start of the line."""
-        return max(getattr(self, "gen_horizon", 0.0), self.playhead())
+        # `playhead()` stays at 0 until the video track has emitted a real frame, while the audio pacer already reads the session clock
+        # (`now()` less the playback delay): so the session clock is a floor too. In steady state the horizon is ahead of both.
+        now = getattr(self, "now", None)
+        return max(getattr(self, "gen_horizon", 0.0), self.playhead(), now() if now is not None else 0.0)
 
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""

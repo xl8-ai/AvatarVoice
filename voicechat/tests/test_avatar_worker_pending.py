@@ -207,6 +207,15 @@ def test_speech_right_after_a_session_attaches_is_not_scheduled_behind_playback(
     assert start_ts >= 14.0, "the start of the line would never be played"
 
 
+def test_speech_is_not_scheduled_behind_the_session_clock_even_while_the_playhead_has_not_moved():
+    w = make_worker()
+    clock = {"t": 10.0}
+    w.start_session(uv_ring=None, af_ring=Ring(), pcm_ring=Ring(), out_q=queue.Queue(), now_fn=lambda: clock["t"], playhead_fn=lambda: 0.0)
+    clock["t"] = 14.0                              # the primer took a while; no video frame has been emitted, so the playhead is still 0
+    w._schedule_phrase(w._tts_epoch, "early", FEATS, PCM, 1.0, "t")
+    assert w.pcm_ring.writes[-1][0] >= 14.0
+
+
 def test_a_phrase_of_a_request_that_gave_up_waiting_is_dropped_and_settled_not_spoken():
     from voicechat.phrase_tag import PhraseTag
     w = make_worker()
