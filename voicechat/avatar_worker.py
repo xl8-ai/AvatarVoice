@@ -84,6 +84,8 @@ class AvatarWorker(threading.Thread):
         self.tts_in_q: "queue.Queue" = queue.Queue(maxsize=32)
         # Phrases handed in whose audio is not yet in the rings (queued, or in wav2vec): see tts_pending.
         self._tts_pending = 0
+        # Phrases that were settled because they failed (a ring write error, an encoder error, a full queue): not the same as a barge-in drop.
+        self._tts_failed = 0
         self._tts_pending_lock = threading.Lock()
         # Bumped by every start_session / end_session. A loop that began on an older number is over, even if a new
         # session cleared `_session_end` before the loop looked: it must not go on running on the new session's rings.
@@ -135,8 +137,17 @@ class AvatarWorker(threading.Thread):
         with self._tts_pending_lock:
             return self._tts_pending
 
-    def _tts_settled(self, n: int = 1) -> None:
+    @property
+    def tts_failed(self) -> int:
+        """How many phrases have been given up on because they failed, since the worker started. A caller that sees this change while it
+        waited knows its speech did not all reach the rings."""
         with self._tts_pending_lock:
+            return self._tts_failed
+
+    def _tts_settled(self, n: int = 1, failed: bool = False) -> None:
+        with self._tts_pending_lock:
+            if failed:
+                self._tts_failed += n
             if self._tts_pending < n:
                 # Every settle must match an earlier submit: a drift here would make /speak wait time out, so say so.
                 log.warning(f"tts_pending would go below zero ({self._tts_pending} - {n}); clamped")
@@ -196,7 +207,7 @@ class AvatarWorker(threading.Thread):
             ms = (time.perf_counter() - tt) * 1000
         except Exception:
             log.exception(f"[{tag}] phrase processing failed")
-            self._tts_settled()
+            self._tts_settled(failed=True)
             return
         try:
             self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag)   # settles the phrase itself, even when it raises
@@ -223,7 +234,7 @@ class AvatarWorker(threading.Thread):
         try:
             self.tts_in_q.put_nowait((phrase, pcm_16k, epoch))
         except queue.Full:
-            self._tts_settled()
+            self._tts_settled(failed=True)
             log.warning("tts_in_q full, dropping phrase")
 
     def barge_in(self, cut_ts: float) -> None:
@@ -269,19 +280,22 @@ class AvatarWorker(threading.Thread):
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
         scheduled = False
+        ok = False
         try:
             with self._sched_lock:
                 if epoch != self._tts_epoch:
                     log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                    ok = True   # dropped on purpose: not a failure
                     return
                 horizon = getattr(self, "gen_horizon", self.playhead())
                 target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
                 self.af_ring.write(feats_np, start_ts=target_ts)
                 self.pcm_ring.write(pcm_16k, start_ts=target_ts)
-                scheduled = True
+                scheduled = ok = True
         finally:
-            # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once.
-            self._tts_settled()
+            # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;
+            # an error is counted as a failure, so a waiting /speak does not report it as scheduled.
+            self._tts_settled(failed=not ok)
         if scheduled:
             log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
                      f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")

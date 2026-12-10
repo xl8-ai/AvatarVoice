@@ -42,6 +42,7 @@ class SpeakApi:
         get_worker: Callable[[], Any],
         playback_delay: Callable[[Any], float],
         start_reply: Callable[[Any, str], "asyncio.Task"],
+        on_spoken: Optional[Callable[[str], None]] = None,
         environ: Any = os.environ,
         settle_timeout_s: float = SETTLE_TIMEOUT_S,
     ):
@@ -50,6 +51,9 @@ class SpeakApi:
         self._worker = get_worker
         self._delay = playback_delay
         self._start_reply = start_reply
+        # Called with a line once it has finished playing, uncut (the model's history learns what the avatar really said).
+        self._on_spoken = on_spoken
+        self._background: set = set()
         self._environ = environ
         self._settle_timeout_s = settle_timeout_s
         # Per-session state is kept here, not written onto the sessions: one lock (one pipeline at a time) and a count of /stop calls.
@@ -103,6 +107,42 @@ class SpeakApi:
                 return False
             sess.reply_task = start()
             return True
+
+    def _playing_for(self, sess, worker) -> float:
+        delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
+        return max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
+
+    def _failures(self, worker) -> int:
+        return getattr(worker, "tts_failed", 0) if worker is not None else 0
+
+    def _watch_until_played(self, sess, task, text: str, stops_at_start: int, failed_at_start: int) -> None:
+        """Tell `on_spoken` about `text` once it has played to the end: after the reply task finished, the audio reached the rings without a
+        failure, and then for as long as it plays, with no stop, barge-in or change of session in between. A line that was cut is not
+        recorded (nothing, rather than a claim that it was said)."""
+        if self._on_spoken is None:
+            return
+
+        async def watch():
+            def intact():
+                return self._stops.get(sess, 0) == stops_at_start and self._active() is sess
+            try:
+                await task
+                worker = self._worker()
+                if worker is not None and not await self._wait_scheduled(worker):
+                    return
+                if self._failures(worker) != failed_at_start or not intact():
+                    return
+                await asyncio.sleep(self._playing_for(sess, worker))
+                if intact():
+                    self._on_spoken(text)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                return
+
+        t = asyncio.ensure_future(watch())
+        self._background.add(t)
+        t.add_done_callback(self._background.discard)
 
     def _cut_playback(self, sess) -> None:
         worker = self._worker()
@@ -177,8 +217,10 @@ class SpeakApi:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
             if self._active() is not sess:
                 return web.json_response({"error": "the session closed or is no longer the one the avatar is showing"}, status=409)
+            failed_at_start = self._failures(self._worker())
             task = self._start_reply(sess, text)
             sess.reply_task = task
+            self._watch_until_played(sess, task, text, stops_at_entry, failed_at_start)
             if not wait:
                 return web.json_response({"ok": True, "session_id": sess.id})
             try:
@@ -193,9 +235,10 @@ class SpeakApi:
             # also settles the pending count): in both cases the speech did not play.
             if stopped() or self._active() is not sess:
                 return web.json_response({"ok": True, "session_id": sess.id, "interrupted": True, "playing_for_s": 0.0})
-            delay = (self._delay(worker) if worker is not None else 0.0) + sess.lipsync_offset_s
-            playing = max(0.0, sess.avatar_audio_pcm_ring.write_ts - (sess.now() - delay))
-            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(playing, 2), "scheduled": settled})
+            # A phrase that failed (a ring write error, a full queue) is settled too, so "nothing pending" is not "it reached the rings".
+            if self._failures(worker) != failed_at_start:
+                return web.json_response({"ok": False, "session_id": sess.id, "interrupted": False, "playing_for_s": 0.0, "scheduled": False, "error": "the speech could not be scheduled"}, status=500)
+            return web.json_response({"ok": True, "session_id": sess.id, "interrupted": False, "playing_for_s": round(self._playing_for(sess, worker), 2), "scheduled": settled})
 
     async def stop(self, request: web.Request) -> web.Response:
         """POST /stop {"session_id": optional}: cut what the avatar is saying and drop what is queued."""

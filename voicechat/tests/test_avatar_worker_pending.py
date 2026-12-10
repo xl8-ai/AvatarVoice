@@ -55,6 +55,7 @@ def make_worker(maxsize=32, cls=None):
     w = object.__new__(cls or _AW)
     w.tts_in_q = queue.Queue(maxsize=maxsize)
     w._tts_pending = 0
+    w._tts_failed = 0
     w._tts_pending_lock = threading.Lock()
     w._sched_lock = threading.Lock()
     w._state_lock = threading.Lock()
@@ -312,3 +313,30 @@ def test_schedule_phrase_itself_settles_when_the_write_raises():
     with pytest.raises(RuntimeError):
         w._schedule_phrase(w._tts_epoch, "p", FEATS, PCM, 1.0, "t")
     assert w.tts_pending == 0
+
+
+def test_failures_are_counted_apart_from_barge_in_drops():
+    w = make_worker(maxsize=1)
+    assert w.tts_failed == 0
+    w.submit_tts("a", PCM)
+    w.submit_tts("b", PCM)                                        # the queue is full: dropped, counted as a failure
+    assert w.tts_failed == 1
+    w.barge_in(0.0)                                               # a barge-in drops the queued one on purpose: not a failure
+    assert w.tts_failed == 1 and w.tts_pending == 0
+    w.submit_tts("c", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: (_ for _ in ()).throw(RuntimeError("encoder")), "t")
+    assert w.tts_failed == 2
+    class BrokenRing(Ring):
+        def write(self, data, start_ts):
+            raise RuntimeError("ring")
+    w.pcm_ring = BrokenRing()
+    w.submit_tts("d", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    assert w.tts_failed == 3
+    w.pcm_ring = Ring()
+    w.submit_tts("e", PCM)
+    phrase, pcm, epoch = w.tts_in_q.get_nowait()
+    w._handle_tts_item(phrase, pcm, epoch, lambda p_, n: FEATS, "t")
+    assert w.tts_failed == 3 and w.tts_pending == 0               # a good phrase is not a failure

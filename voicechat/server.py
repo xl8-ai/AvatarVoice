@@ -59,6 +59,8 @@ from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
+from voicechat.session_state import ActiveSession, release_session
+from voicechat.prewarm import start_prewarm, stop_prewarm
 from voicechat.ice import add_public_candidates
 from voicechat.tts_google import GoogleTTS, voice_after_avatar_switch
 from voicechat.avatar_worker import AvatarWorker
@@ -383,19 +385,13 @@ class Session:
     async def close(self):
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
-        global ACTIVE_SESSION
-        # Only the session the worker is attached to may end it: an older session closing late must not end the newer one's.
-        if self.worker and ACTIVE_SESSION is self:
-            ACTIVE_SESSION = None
-            self.worker.end_session()
+        # Only the session the worker is attached to may end it and reset the model's history (see release_session).
+        release_session(ACTIVE, self, self.worker, LLM)
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
             try: await t
             except: pass
-        # Drop LLM conversation history so the next session starts fresh.
-        if LLM is not None:
-            LLM.reset()
 
 
 # ---------- Inbound track consumers ----------
@@ -720,7 +716,7 @@ def make_vad(session: Session) -> VADWorker:
 PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
 # The session the avatar worker is attached to (set when /offer hands it the worker's rings): the only one that can speak.
-ACTIVE_SESSION: "Session | None" = None
+ACTIVE = ActiveSession()
 _SESSION_IDS = __import__("itertools").count(1)
 
 
@@ -732,7 +728,7 @@ class _SayLLM:
 
 
 def _start_say(sess, text: str) -> "asyncio.Task":
-    task = asyncio.create_task(reply_pipeline(
+    return asyncio.create_task(reply_pipeline(
         text, _SayLLM(text), TTS, AGENT.G,
         feat_ring=sess.avatar_audio_feat_ring,
         pcm_ring=sess.avatar_audio_pcm_ring,
@@ -740,12 +736,10 @@ def _start_say(sess, text: str) -> "asyncio.Task":
         worker=AVATAR_WORKER,
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
     ))
-    # What the avatar said reaches the model's history, so the visitor's next turn is answered knowing it (not when the speech was cut).
-    task.add_done_callback(lambda t: LLM.note_spoken(text) if LLM is not None and not t.cancelled() and t.exception() is None else None)
-    return task
 
 
-SPEAK_API = SpeakApi(SESSIONS, lambda: ACTIVE_SESSION, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say)
+SPEAK_API = SpeakApi(SESSIONS, ACTIVE.get, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say,
+                     on_spoken=lambda text: LLM.note_spoken(text) if LLM is not None else None)
 
 
 async def index(request):
@@ -992,8 +986,7 @@ async def offer(request):
         playhead_fn=lambda: sess.video_playhead,
         on_reanchor=_on_reanchor,
     )
-    global ACTIVE_SESSION
-    ACTIVE_SESSION = sess
+    ACTIVE.attach(sess)
 
     # Start VAD/turn detect
     sess.vad = make_vad(sess)
@@ -1046,47 +1039,8 @@ def _add_public_candidates(sdp: str) -> str:
 
 
 async def prewarm_session(app):
-    """AF_PREWARM=1: run one throwaway session right after start-up, so the first visitor does not wait
-    for the avatar's first-session priming (about 45 s on a fresh start). A visitor who connects meanwhile
-    ends it first (`stop_prewarm`, called by /offer before the worker is handed to the visitor's session)."""
-    if os.environ.get("AF_PREWARM", "0") != "1" or AVATAR_WORKER is None:
-        return
-
-    async def go():
-        w = AVATAR_WORKER
-        t0 = time.monotonic()
-        while not w.warmup_done:           # a property, not a method
-            await asyncio.sleep(0.5)
-        if SESSIONS:
-            return
-        sess = Session("prewarm")
-        sess.worker = w
-        w.start_session(uv_ring=sess.user_video_ring, af_ring=sess.avatar_audio_feat_ring, pcm_ring=sess.avatar_audio_pcm_ring,
-                        out_q=sess.out_video_q, now_fn=sess.now, playhead_fn=lambda: sess.video_playhead)
-        try:
-            w.submit_tts("warm-up", np.zeros(16000 * 3, dtype=np.float32))
-            frames = 0
-            while frames < 75 and time.monotonic() - t0 < 180:
-                try:
-                    sess.out_video_q.get_nowait()
-                    frames += 1
-                except queue.Empty:
-                    await asyncio.sleep(0.05)
-            log.info(f"prewarm session done: {frames} frames in {time.monotonic() - t0:.1f}s")
-        finally:
-            # Whatever ended it (done, a visitor arriving, shutdown): give the worker back, so the next session starts on its own clock.
-            w.end_session()
-
-    app["prewarm"] = asyncio.create_task(go())
-
-
-async def stop_prewarm(app):
-    """End the prewarm session, if one is running, and wait until the worker has been given back."""
-    task = app.get("prewarm")
-    if task is not None and not task.done():
-        task.cancel()
-    if task is not None:
-        await asyncio.gather(task, return_exceptions=True)
+    """AF_PREWARM=1: run one throwaway session right after start-up (see voicechat.prewarm); a visitor connecting ends it first."""
+    start_prewarm(app, os.environ.get("AF_PREWARM", "0") == "1", AVATAR_WORKER, lambda: Session("prewarm"), SESSIONS)
 
 
 async def preload_tts(app):

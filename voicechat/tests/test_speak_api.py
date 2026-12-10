@@ -30,6 +30,7 @@ class FakeWorker:
     def __init__(self):
         self.cuts = []
         self.tts_pending = 0
+        self.tts_failed = 0
 
     def barge_in(self, cut_ts):
         self.cuts.append(cut_ts)
@@ -38,7 +39,7 @@ class FakeWorker:
 class Rig:
     """An SpeakApi over fake sessions; `spoken` records every text a reply was started for, in order."""
 
-    def __init__(self, sessions=("s1",), env=None, reply_s=0.0, settle_timeout_s=1.0, active=None):
+    def __init__(self, sessions=("s1",), env=None, reply_s=0.0, settle_timeout_s=1.0, active=None, record=True):
         self.sessions = {sid: FakeSession(sid) for sid in sessions}
         # The worker's attached session: by default the newest, as /offer leaves it; a test can say otherwise.
         self.active = active
@@ -48,7 +49,8 @@ class Rig:
         self.max_running = 0
         self.reply_s = reply_s
         self.env = {"AF_SPEAK_TOKEN": TOKEN} if env is None else env
-        self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, environ=self.env, settle_timeout_s=settle_timeout_s)
+        self.recorded = []
+        self.api = SpeakApi(self.sessions, self._get_active, lambda: self.worker, lambda w: 0.5, self._start, on_spoken=(self.recorded.append if record else None), environ=self.env, settle_timeout_s=settle_timeout_s)
 
     def _get_active(self):
         if self.active is not None:
@@ -457,3 +459,89 @@ def test_a_waited_speak_reports_interrupted_when_the_worker_moved_to_a_newer_ses
         return await r.json()
     out = with_client(rig, body)
     assert out["interrupted"] is True and out["playing_for_s"] == 0.0
+
+
+def test_a_line_is_recorded_for_the_model_only_after_it_has_played_to_the_end():
+    rig = Rig()                                   # nothing in the ring: it "plays" for 0 s
+    async def body(c):
+        await post(c, "/speak", {"text": "Hello there."})
+        await asyncio.sleep(0.1)
+    with_client(rig, body)
+    assert rig.recorded == ["Hello there."]
+
+
+def test_a_line_that_was_cut_or_failed_or_overtaken_is_not_recorded():
+    # 1. a stop while it was still playing
+    rig = Rig()
+    rig.sessions["s1"].avatar_audio_pcm_ring.write_ts = 100.0 + 0.5 + 0.3   # 0.3 s of speech still to play
+    async def stopped(c):
+        await post(c, "/speak", {"text": "cut by a stop"})
+        await asyncio.sleep(0.05)
+        await post(c, "/stop", {})
+        await asyncio.sleep(0.4)
+    with_client(rig, stopped)
+    assert rig.recorded == []
+    # 2. the visitor spoke over it
+    rig2 = Rig()
+    rig2.sessions["s1"].avatar_audio_pcm_ring.write_ts = 100.8
+    async def barge(c):
+        await post(c, "/speak", {"text": "cut by the visitor"})
+        await asyncio.sleep(0.05)
+        rig2.api.note_stop(rig2.sessions["s1"])
+        await asyncio.sleep(0.4)
+    with_client(rig2, barge)
+    assert rig2.recorded == []
+    # 3. the worker moved to a newer session while it played
+    rig3 = Rig(sessions=("s1", "s2"), active="s1")
+    rig3.sessions["s1"].avatar_audio_pcm_ring.write_ts = 100.8
+    async def moved(c):
+        await post(c, "/speak", {"text": "overtaken"})
+        await asyncio.sleep(0.05)
+        rig3.active = "s2"
+        await asyncio.sleep(0.4)
+    with_client(rig3, moved)
+    assert rig3.recorded == []
+    # 4. a phrase failed on the way to the rings
+    rig4 = Rig()
+    rig4.worker.tts_pending = 1
+    async def failed(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "failed"}))
+        await asyncio.sleep(0.05)
+        rig4.worker.tts_failed += 1               # the worker gave up on it ...
+        rig4.worker.tts_pending = 0               # ... and settled it
+        await first
+        await asyncio.sleep(0.1)
+    with_client(rig4, failed)
+    assert rig4.recorded == []
+    # 5. the reply task itself was cancelled or raised
+    rig5 = Rig(reply_s=5.0)
+    async def cancelled(c):
+        await post(c, "/speak", {"text": "never finishes"})
+        await asyncio.sleep(0.02)
+        await post(c, "/stop", {})
+        await asyncio.sleep(0.1)
+    with_client(rig5, cancelled)
+    assert rig5.recorded == []
+
+
+def test_a_waited_speak_whose_phrase_failed_does_not_say_scheduled():
+    rig = Rig()
+    rig.worker.tts_pending = 1
+
+    async def body(c):
+        first = asyncio.ensure_future(post(c, "/speak", {"text": "hello", "wait": True}))
+        await asyncio.sleep(0.05)
+        rig.worker.tts_failed += 1
+        rig.worker.tts_pending = 0
+        r = await first
+        return r.status, await r.json()
+    status, out = with_client(rig, body)
+    assert status == 500 and out["scheduled"] is False and "could not be scheduled" in out["error"]
+
+
+def test_no_recording_hook_means_nothing_is_watched():
+    rig = Rig(record=False)
+    async def body(c):
+        assert (await post(c, "/speak", {"text": "hi"})).status == 200
+    with_client(rig, body)
+    assert rig.recorded == []
