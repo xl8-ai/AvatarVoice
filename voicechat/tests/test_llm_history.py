@@ -101,3 +101,22 @@ def test_two_lines_asked_for_back_to_back_stay_in_order(client):
     client.note_spoken("One.", mark)
     client.note_spoken("Two.", mark)
     assert client.history[1]["content"] == "Hello. One. Two."
+
+
+def test_an_api_key_is_sent_as_a_bearer_header_and_none_means_no_header():
+    saved = {n: sys.modules.get(n) for n in ("httpx", "voicechat.llm")}
+    httpx = MagicMock()
+    sys.modules["httpx"] = httpx
+    sys.modules.pop("voicechat.llm", None)
+    try:
+        from voicechat.llm import VLLMClient
+        VLLMClient(model="m", api_key="secret")
+        assert httpx.AsyncClient.call_args.kwargs["headers"] == {"Authorization": "Bearer secret"}
+        VLLMClient(model="m")
+        assert httpx.AsyncClient.call_args.kwargs["headers"] is None
+    finally:
+        for name, mod in saved.items():
+            if mod is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = mod

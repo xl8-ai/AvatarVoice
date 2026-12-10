@@ -29,7 +29,8 @@ class VLLMClient:
     def __init__(self, model: str,
                  base_url: str = "http://localhost:8000/v1",
                  system_prompt: str = "You are a helpful, warm voice-chat assistant. Reply briefly and conversationally.",
-                 max_history: int = 8):
+                 max_history: int = 8,
+                 api_key: str | None = None):
         self.model = model
         self.base_url = base_url
         self.system_prompt = system_prompt
@@ -42,7 +43,9 @@ class VLLMClient:
         # The assistant messages made for lines spoken from outside (so later lines at the same place join them, in order).
         self._spoken: List[dict] = []
         self.max_history = max_history
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0))
+        # A bearer key for an endpoint that wants one (AF_LLM_API_KEY): the presenter's bridge, when it is reachable from outside.
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0), headers=headers)
 
     def warmup(self) -> None:
         """One tiny request at startup: the server's first request is ~0.5 s slower
