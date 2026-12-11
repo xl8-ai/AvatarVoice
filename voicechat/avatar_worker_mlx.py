@@ -61,14 +61,16 @@ class MLXAvatarWorker(AvatarWorker):
                     break
                 with self._state_lock:
                     self._session_ready.clear()
+                    self._loop_gen = self._session_gen
+                    self._loop_q = loop_q = self.out_q
                 log.info("avatar worker (mlx): new session attached, running loop")
                 try:
                     self._run_loop()
                 except Exception:
                     log.exception("avatar worker (mlx): session loop crashed")
                 finally:
-                    if self.out_q is not None:
-                        try: self.out_q.put_nowait(None)
+                    if loop_q is not None:
+                        try: loop_q.put_nowait(None)
                         except queue.Full: pass
                     torch.mps.empty_cache()
                 log.info("avatar worker (mlx): session ended, back to idle")
@@ -123,24 +125,11 @@ class MLXAvatarWorker(AvatarWorker):
         """wav2vec each queued TTS phrase and schedule features + PCM into the
         rings at the generation horizon (same scheduling as the CUDA worker)."""
         while True:
-            epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
-            try:
-                n_frames = max(1, (pcm_16k.size + 639) // 640)
-                n_samples_needed = n_frames * 640
-                if pcm_16k.size < n_samples_needed:
-                    pcm_16k = np.concatenate([pcm_16k, np.zeros(n_samples_needed - pcm_16k.size, np.float32)])
-                else:
-                    pcm_16k = pcm_16k[:n_samples_needed]
-                tt = time.perf_counter()
-                feats_np = np.array(self.pipe.audio_features(pcm_16k, n_frames, normalize=False)[0])
-                ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec")
-            except Exception:
-                log.exception("[wav2vec] phrase processing failed")
+            self._handle_tts_item(phrase, pcm_16k, epoch, owner, lambda pcm, n: np.array(self.pipe.audio_features(pcm, n, normalize=False)[0]), "wav2vec")
 
     def _emit(self, pixels: torch.Tensor, block_start_ts: float):
         self._emit_pixel_block(pixels.unsqueeze(0).float(), block_start_ts)
@@ -167,12 +156,12 @@ class MLXAvatarWorker(AvatarWorker):
         gen_t = clip
         next_block_ts = max(prime_start + clip / 25.0, self.now())
         start_pos = gen_t - 2
-        self.gen_horizon = next_block_ts
+        self._publish_progress(next_block_ts)
         REANCHOR_EVERY = 112   # ~45 s
         MAX_DEFER = 162        # ~65 s hard cap
         blocks_since_reanchor = 0
 
-        while not (self._session_end.is_set() or self._shutdown.is_set()):
+        while not self._session_over():
             t_loop0 = time.perf_counter()
             self._drain_tts_queue()
             block_end_ts = next_block_ts + block / 25.0
@@ -193,15 +182,14 @@ class MLXAvatarWorker(AvatarWorker):
                 s.reset(1)
                 x_t = s.prime(self._feats(window_start_ts, clip), pipe.r_s, self._noise(clip))
                 mx.eval(x_t, s.kv_cache)
-                if self._last_emitted_frame is not None:
-                    self._fade_anchor = self._last_emitted_frame.copy()
-                self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
-                log.info(f"avatar worker (mlx): reanchored @ gen_t={gen_t} "
-                         f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
-                if self.on_reanchor is not None:
-                    try: self.on_reanchor()
-                    except Exception:
-                        log.exception("on_reanchor callback failed")
+                armed = self._arm_reanchor_fade()
+                if armed:
+                    log.info(f"avatar worker (mlx): reanchored @ gen_t={gen_t} "
+                             f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
+                    if self.on_reanchor is not None:
+                        try: self.on_reanchor()
+                        except Exception:
+                            log.exception("on_reanchor callback failed")
                 blocks_since_reanchor = 0
                 gen_t = clip
                 start_pos = gen_t - 2
@@ -222,14 +210,10 @@ class MLXAvatarWorker(AvatarWorker):
                 gen_t += block
 
             next_block_ts = max(block_end_ts, self.now())
-            self.gen_horizon = next_block_ts
-            self._release_played()
-            if compute_time > self.block_time_ewma:
-                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
-            else:
-                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
+            self._publish_progress(next_block_ts)
+            self._note_compute_time(compute_time)
             lead = next_block_ts - self.now()
-            if lead > 0.0:
+            if lead > 0.0 and not self._session_over():
                 time.sleep(min(lead, 0.4))
 
             if (gen_t // block) % 10 == 0:

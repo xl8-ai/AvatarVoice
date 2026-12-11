@@ -16,7 +16,7 @@ Then open http://<host>:8082 in a browser.
 """
 from __future__ import annotations
 
-import os, sys, asyncio, time, logging, argparse, threading, queue, ctypes, json
+import os, sys, asyncio, time, logging, argparse, threading, queue, ctypes, json, itertools
 from pathlib import Path
 from fractions import Fraction
 
@@ -56,8 +56,13 @@ from voicechat.face_crop import FaceCropper
 from voicechat.vad import VADWorker, TurnDetectorConfig
 from voicechat.stt import WhisperSTT, ParakeetSTT
 from voicechat.llm import VLLMClient
-from voicechat.tts import PhononTTS, resample_24k_to_48k
+from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
+from voicechat.speak_api import SpeakApi
+from voicechat.session_state import SessionBoundWorker, hand_over, ActiveSession, barge_in_worker, release_session
+from voicechat.prewarm import start_prewarm, stop_prewarm
+from voicechat.ice import add_public_candidates
+from voicechat.tts_google import GoogleTTS, read_phrases, voice_after_avatar_switch
 from voicechat.avatar_worker import AvatarWorker
 
 # Inference backend: "torch" (CUDA, the original path) or "mlx" (Apple Silicon:
@@ -152,10 +157,11 @@ def init_singletons_mlx(avatar_ref_path: str = None):
     log.info("loading Parakeet STT (MLX)")
     STT = ParakeetMLXSTT()
     log.info("loading Phonon TTS")
-    TTS = PhononTTS()
+    TTS = make_tts()
     log.info("creating LLM client")
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "mlx-community/Qwen3-4B-Instruct-2507-4bit"),
-                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"),
+                     api_key=os.environ.get("AF_LLM_API_KEY") or None)
     LLM.warmup()
 
     ref_path = avatar_ref_path or str(ROOT / "data/rumi.jpg")
@@ -180,7 +186,8 @@ def init_singletons_tinygrad(avatar_ref_path: str = None):
     AGENT, STT, TTS = tg.connect()
     FACE_CROPPER = None
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "qwen3-4b"),
-                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"),
+                     api_key=os.environ.get("AF_LLM_API_KEY") or None)
     LLM.warmup()
     ref_path = avatar_ref_path or str(ROOT / "data/rumi.jpg")
     AVATAR_REF_TENSOR = _preprocess_avatar(ref_path)
@@ -274,11 +281,12 @@ def init_singletons(avatar_ref_path: str = None, single_gpu: bool = False):
         STT = WhisperSTT(device=aux_device)
 
     log.info("loading Phonon TTS")
-    TTS = PhononTTS()
+    TTS = make_tts()
 
     log.info("creating vLLM client")
     LLM = VLLMClient(model=os.environ.get("AF_LLM_MODEL", "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"),
-                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"))
+                     base_url=os.environ.get("AF_LLM_BASE_URL", "http://localhost:8000/v1"),
+                     api_key=os.environ.get("AF_LLM_API_KEY") or None)
     LLM.warmup()
 
     # Preprocess the avatar reference portrait once
@@ -380,16 +388,13 @@ class Session:
     async def close(self):
         if self.reply_task and not self.reply_task.done():
             self.reply_task.cancel()
-        if self.worker:
-            self.worker.end_session()
+        # Only the session the worker is attached to may end it and reset the model's history (see release_session).
+        release_session(ACTIVE, self, self.worker, LLM)
         for t in self._tasks:
             t.cancel()
         for t in self._tasks:
             try: await t
             except: pass
-        # Drop LLM conversation history so the next session starts fresh.
-        if LLM is not None:
-            LLM.reset()
 
 
 # ---------- Inbound track consumers ----------
@@ -665,13 +670,15 @@ def make_vad(session: Session) -> VADWorker:
         #       audio playback cursor (same position AvatarAudioTrack reads). LLM +
         #       TTS run faster than realtime, so most of a reply is usually already
         #       in the rings; letting it play out meant barge-in did nothing.
+        SPEAK_API.note_stop(session)   # a /speak under way sees that the visitor cut in
         barged = session.reply_task and not session.reply_task.done()
         if barged:
             log.info(f"[{session.id}] barge-in: cancelling reply_task")
             session.reply_task.cancel()
-        if AVATAR_WORKER is not None:
-            cursor = session.now() - (_playback_delay(AVATAR_WORKER) + session.lipsync_offset_s)
-            AVATAR_WORKER.barge_in(max(0.0, cursor))
+        worker = barge_in_worker(ACTIVE, session, AVATAR_WORKER)    # only the session the worker is attached to may cut it
+        if worker is not None:
+            cursor = session.now() - (_playback_delay(worker) + session.lipsync_offset_s)
+            worker.barge_in(max(0.0, cursor))
 
     async def on_done(audio: np.ndarray, start_ts: float, end_ts: float):
         log.info(f"[{session.id}] turn complete: {end_ts - start_ts:.2f}s audio")
@@ -686,14 +693,15 @@ def make_vad(session: Session) -> VADWorker:
         session.chat("you", text)
         # Stream avatar text per-phrase as it's queued for speech; keeps the
         # transcript in sync even if barge-in cancels mid-reply.
-        session.reply_task = asyncio.create_task(reply_pipeline(
+        # Under the session's speak lock: this turn and a /speak never run pipelines at once.
+        await SPEAK_API.run_reply(session, lambda: asyncio.create_task(reply_pipeline(
             text, LLM, TTS, AGENT.G,
             feat_ring=session.avatar_audio_feat_ring,
             pcm_ring=session.avatar_audio_pcm_ring,
             now_fn=session.now,
-            worker=AVATAR_WORKER,
+            worker=SessionBoundWorker(AVATAR_WORKER, ACTIVE, session),
             on_phrase=lambda phrase: session.chat("avatar", phrase),
-        ))
+        )))
 
     vad_cls = VADWorker
     if BACKEND == "tinygrad":
@@ -711,6 +719,33 @@ def make_vad(session: Session) -> VADWorker:
 # ---------- aiohttp ----------
 PCS: set[RTCPeerConnection] = set()
 SESSIONS: dict[str, Session] = {}
+# The session the avatar worker is attached to (set when /offer hands it the worker's rings): the only one that can speak.
+ACTIVE = ActiveSession()
+_SESSION_IDS = itertools.count(1)
+
+
+class _SayLLM:
+    """Stands in for the LLM so reply_pipeline speaks the given text as it is."""
+    def __init__(self, text: str): self.text = text
+    async def stream(self, _user_text: str):
+        yield self.text
+
+
+def _start_say(sess, text: str, tag) -> "asyncio.Task":
+    return asyncio.create_task(reply_pipeline(
+        text, _SayLLM(text), TTS, AGENT.G,
+        feat_ring=sess.avatar_audio_feat_ring,
+        pcm_ring=sess.avatar_audio_pcm_ring,
+        now_fn=sess.now,
+        worker=SessionBoundWorker(AVATAR_WORKER, ACTIVE, sess),
+        on_phrase=lambda phrase: sess.chat("avatar", phrase),
+        owner=tag,   # counts what this /speak handed to the worker (see PhraseTag)
+    ))
+
+
+SPEAK_API = SpeakApi(SESSIONS, ACTIVE.get, lambda: AVATAR_WORKER, lambda w: _playback_delay(w) if w is not None else 0.0, _start_say,
+                     on_spoken=lambda text, mark: LLM.note_spoken(text, mark) if LLM is not None else None,
+                     spoken_mark=lambda: LLM.mark() if LLM is not None else None)
 
 
 async def index(request):
@@ -854,9 +889,10 @@ async def set_avatar(request):
     LLM.reset()   # fresh conversation with the new persona
     # Match TTS voice to gender so the avatar sounds plausible.
     if TTS is not None:
-        voice = (PhononTTS.DEFAULT_VOICE_MALE if gender == "male"
-                 else PhononTTS.DEFAULT_VOICE_FEMALE)
-        TTS.set_voice(voice)
+        voice = voice_after_avatar_switch(isinstance(TTS, GoogleTTS), getattr(TTS, "voice", None), gender,
+                                          PhononTTS.DEFAULT_VOICE_MALE, PhononTTS.DEFAULT_VOICE_FEMALE)
+        if voice:
+            TTS.set_voice(voice)
     CURRENT_AVATAR = {"id": entry["id"], "file": entry["file"],
                       "name": display_name, "gender": gender}
     log.info(f"switched to avatar id={entry['id']} name={display_name!r} gender={gender}")
@@ -866,95 +902,112 @@ async def set_avatar(request):
 async def offer(request):
     init_singletons()
 
-    # Belt-and-suspenders: also clear LLM history here. If the previous
-    # session didn't close cleanly (crash, abandoned tab, etc.) sess.close()
-    # may not have run; this guarantees fresh conversation per /offer.
-    if LLM is not None:
-        LLM.reset()
+    async def read_request():
+        await stop_prewarm(request.app)
+        return await request.json()
 
-    params = await request.json()
-    offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
+    def build_session(params):
+        """Everything that can fail while the live visitor is still attached: the offer, the peer, the new session's handlers."""
+        offer_desc = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
 
-    # Empty ice servers list = skip STUN. For local/LAN delivery the host
-    # candidates alone are enough and we don't pay ~1 s waiting for STUN.
-    pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
-    PCS.add(pc)
-    session_id = f"s{len(SESSIONS)+1}"
-    sess = Session(session_id)
-    SESSIONS[session_id] = sess
-    log.info(f"[{session_id}] new peer connection")
+        # Empty ice servers list = skip STUN. For local/LAN delivery the host
+        # candidates alone are enough and we don't pay ~1 s waiting for STUN.
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        PCS.add(pc)
+        session_id = f"s{next(_SESSION_IDS)}"
+        sess = Session(session_id)
+        SESSIONS[session_id] = sess
+        log.info(f"[{session_id}] new peer connection")
 
-    @pc.on("track")
-    def on_track(track):
-        log.info(f"[{session_id}] inbound track: {track.kind}")
-        if track.kind == "audio":
-            sess.add_task(asyncio.create_task(consume_mic(track, sess)))
-        # Video track from browser is accepted (needed for WebRTC SDP
-        # negotiation) but not consumed — FaceCropper is disabled, user
-        # motion is zeroed, and nothing needs the frames.
+        @pc.on("track")
+        def on_track(track):
+            log.info(f"[{session_id}] inbound track: {track.kind}")
+            if track.kind == "audio":
+                sess.add_task(asyncio.create_task(consume_mic(track, sess)))
+            # Video track from browser is accepted (needed for WebRTC SDP
+            # negotiation) but not consumed — FaceCropper is disabled, user
+            # motion is zeroed, and nothing needs the frames.
 
-    @pc.on("datachannel")
-    def on_datachannel(channel):
-        log.info(f"[{session_id}] data channel: {channel.label}")
-        if channel.label == "chat":
-            sess.chat_ch = channel
-            @channel.on("message")
-            def on_chat_msg(msg):
-                try:
-                    data = json.loads(msg)
-                except Exception:
-                    return
-                t = data.get("type")
-                if t == "barge-in":
-                    sess.barge_in_enabled = bool(data.get("enabled", True))
-                    log.info(f"[{session_id}] barge-in {'enabled' if sess.barge_in_enabled else 'disabled'}")
-                elif t == "mute-mic":
-                    sess.mic_muted = bool(data.get("muted", False))
-                    log.info(f"[{session_id}] mic {'muted' if sess.mic_muted else 'unmuted'}")
-                elif t == "config":
-                    key = data.get("key"); value = data.get("value")
-                    if key == "lipsync":
-                        # milliseconds in from the client; store as seconds
-                        sess.lipsync_offset_s = float(value) / 1000.0
-                        log.info(f"[{session_id}] lipsync offset = {value:.0f} ms")
+        @pc.on("datachannel")
+        def on_datachannel(channel):
+            log.info(f"[{session_id}] data channel: {channel.label}")
+            if channel.label == "chat":
+                sess.chat_ch = channel
+                @channel.on("message")
+                def on_chat_msg(msg):
+                    try:
+                        data = json.loads(msg)
+                    except Exception:
                         return
-                    if sess.vad is None: return
-                    cfg = sess.vad.cfg
-                    if key == "rms":
-                        cfg.rms_gate = float(value)
-                    elif key == "prob":
-                        cfg.speech_prob_threshold = float(value)
-                    elif key == "enter":
-                        # seconds → chunks (32 ms each)
-                        cfg.enter_speech_frames = max(1, int(round(float(value) * 1000 / 32)))
-                    log.info(f"[{session_id}] config {key}={value} → "
-                             f"rms={cfg.rms_gate} prob={cfg.speech_prob_threshold} "
-                             f"enter={cfg.enter_speech_frames}")
+                    t = data.get("type")
+                    if t == "barge-in":
+                        sess.barge_in_enabled = bool(data.get("enabled", True))
+                        log.info(f"[{session_id}] barge-in {'enabled' if sess.barge_in_enabled else 'disabled'}")
+                    elif t == "mute-mic":
+                        sess.mic_muted = bool(data.get("muted", False))
+                        log.info(f"[{session_id}] mic {'muted' if sess.mic_muted else 'unmuted'}")
+                    elif t == "config":
+                        key = data.get("key"); value = data.get("value")
+                        if key == "lipsync":
+                            # milliseconds in from the client; store as seconds
+                            sess.lipsync_offset_s = float(value) / 1000.0
+                            log.info(f"[{session_id}] lipsync offset = {value:.0f} ms")
+                            return
+                        if sess.vad is None: return
+                        cfg = sess.vad.cfg
+                        if key == "rms":
+                            cfg.rms_gate = float(value)
+                        elif key == "prob":
+                            cfg.speech_prob_threshold = float(value)
+                        elif key == "enter":
+                            # seconds → chunks (32 ms each)
+                            cfg.enter_speech_frames = max(1, int(round(float(value) * 1000 / 32)))
+                        log.info(f"[{session_id}] config {key}={value} → "
+                                 f"rms={cfg.rms_gate} prob={cfg.speech_prob_threshold} "
+                                 f"enter={cfg.enter_speech_frames}")
 
-    @pc.on("connectionstatechange")
-    async def on_state():
-        log.info(f"[{session_id}] pc state: {pc.connectionState}")
-        if pc.connectionState in ("failed", "closed", "disconnected"):
-            await sess.close()
-            SESSIONS.pop(session_id, None)
-            PCS.discard(pc)
-            try: await pc.close()
-            except: pass
+        @pc.on("connectionstatechange")
+        async def on_state():
+            log.info(f"[{session_id}] pc state: {pc.connectionState}")
+            if pc.connectionState in ("failed", "closed", "disconnected"):
+                await sess.close()
+                SESSIONS.pop(session_id, None)
+                PCS.discard(pc)
+                try: await pc.close()
+                except: pass
 
-    # Hand this session's rings to the persistent avatar worker
-    sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
-    def _on_reanchor():
-        try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
+        # Hand this session's rings to the persistent avatar worker
+        sess.worker = AVATAR_WORKER   # reference so sess.close() can call end_session()
+        def _on_reanchor():
+            try: sess.chat_ch and sess.chat_ch.send(json.dumps({"type": "log", "text": "reanchor"}))
+            except Exception: pass
+        built.update(pc=pc, offer_desc=offer_desc)
+        return sess, dict(
+            uv_ring=sess.user_video_ring,
+            af_ring=sess.avatar_audio_feat_ring,
+            pcm_ring=sess.avatar_audio_pcm_ring,
+            out_q=sess.out_video_q,
+            now_fn=sess.now,
+            playhead_fn=lambda: sess.video_playhead,
+            on_reanchor=_on_reanchor,
+        )
+
+    # The previous session is retired only once the request has been read and the new peer exists (`hand_over`): a request that fails
+    # before that leaves the visitor who is live untouched.
+    built = {}
+    async def discard(never_attached):
+        """A session that was built and could not be attached: take it out of the registries and close its peer."""
+        SESSIONS.pop(never_attached.id, None)
+        pc_ = built.get("pc")
+        if pc_ is not None:
+            PCS.discard(pc_)
+            try: await pc_.close()
+            except Exception: pass
+        try: await never_attached.close()
         except Exception: pass
-    AVATAR_WORKER.start_session(
-        uv_ring=sess.user_video_ring,
-        af_ring=sess.avatar_audio_feat_ring,
-        pcm_ring=sess.avatar_audio_pcm_ring,
-        out_q=sess.out_video_q,
-        now_fn=sess.now,
-        playhead_fn=lambda: sess.video_playhead,
-        on_reanchor=_on_reanchor,
-    )
+
+    sess = await hand_over(ACTIVE, LLM, AVATAR_WORKER, read_request, build_session, discard)
+    pc, offer_desc = built["pc"], built["offer_desc"]
 
     # Start VAD/turn detect
     sess.vad = make_vad(sess)
@@ -971,7 +1024,7 @@ async def offer(request):
     # (fe80:/fd*:), Docker bridge (172.17.*, 172.18.*), Tailscale (100.64/10),
     # and the loopback-stun placeholder. Dramatically cuts the connectivity-
     # check time because the browser isn't trying every path.
-    sdp = _trim_ice_candidates(pc.localDescription.sdp)
+    sdp = _add_public_candidates(_trim_ice_candidates(pc.localDescription.sdp))
     return web.json_response({"sdp": sdp, "type": pc.localDescription.type})
 
 
@@ -998,7 +1051,35 @@ def _trim_ice_candidates(sdp: str) -> str:
     return "\r\n".join(kept) + "\r\n"
 
 
+def _add_public_candidates(sdp: str) -> str:
+    """AF_PUBLIC_IP: see voicechat.ice.add_public_candidates."""
+    public = os.environ.get("AF_PUBLIC_IP", "").strip()
+    if public:
+        log.info(f"ICE: advertising public address {public}")
+    return add_public_candidates(sdp, public)
+
+
+async def prewarm_session(app):
+    """AF_PREWARM=1: run one throwaway session right after start-up (see voicechat.prewarm); a visitor connecting ends it first."""
+    start_prewarm(app, os.environ.get("AF_PREWARM", "0") == "1", AVATAR_WORKER, lambda: Session("prewarm"), SESSIONS)
+
+
+async def preload_tts(app):
+    """AF_TTS_PRELOAD_FILE: phrases (one per line) to synthesise at start-up, so the avatar's quick acknowledgements start at once.
+    Optional: an unreadable file is a warning, not a failed start; the task is cancelled at shutdown."""
+    path = os.environ.get("AF_TTS_PRELOAD_FILE")
+    if not path or TTS is None or not hasattr(TTS, "preload"):
+        return
+    phrases = await asyncio.to_thread(read_phrases, path)
+    if phrases:
+        app["preload_tts"] = asyncio.create_task(TTS.preload(phrases))
+
+
 async def on_shutdown(app):
+    task = app.get("preload_tts")
+    if task is not None and not task.done():
+        task.cancel()
+    await stop_prewarm(app)   # the throwaway session is not in SESSIONS: give the worker back here
     await asyncio.gather(*[s.close() for s in SESSIONS.values()], return_exceptions=True)
     await asyncio.gather(*[pc.close() for pc in PCS], return_exceptions=True)
     SESSIONS.clear(); PCS.clear()
@@ -1033,6 +1114,9 @@ def main():
     app.router.add_get("/thumb/{id}", thumb)
     app.router.add_post("/set-avatar", set_avatar)
     app.router.add_post("/offer", offer)
+    SPEAK_API.add_routes(app)
+    app.on_startup.append(prewarm_session)
+    app.on_startup.append(preload_tts)
     app.on_shutdown.append(on_shutdown)
 
     log.info(f"voice-chat server listening on http://<host>:{args.port}")

@@ -82,6 +82,16 @@ class AvatarWorker(threading.Thread):
         # TTS -> wav2vec work queue — reply_pipeline posts (text, pcm_f32_16k) items here
         # and worker handles the wav2vec batch itself so no cross-thread GPU contention.
         self.tts_in_q: "queue.Queue" = queue.Queue(maxsize=32)
+        # Phrases handed in whose audio is not yet in the rings (queued, or in wav2vec): see tts_pending.
+        self._tts_pending = 0
+        # Phrases that were settled because they failed (a ring write error, an encoder error, a full queue): not the same as a barge-in drop.
+        self._tts_failed = 0
+        self._tts_pending_lock = threading.Lock()
+        # Bumped by every start_session / end_session. A loop that began on an older number is over, even if a new
+        # session cleared `_session_end` before the loop looked: it must not go on running on the new session's rings.
+        self._session_gen = 0
+        self._loop_gen = 0
+        self._loop_q = None   # the queue of the session the running loop belongs to (read once, when the loop starts)
         self._session_ready = threading.Event()
         self._session_end = threading.Event()
         self._shutdown = threading.Event()
@@ -120,19 +130,67 @@ class AvatarWorker(threading.Thread):
     def warmup_done(self) -> bool:
         return self._warmup_done.is_set()
 
+    @property
+    def tts_pending(self) -> int:
+        """Phrases submitted whose audio has not been scheduled into the rings yet (or dropped by a barge-in). Zero means the rings
+        hold everything submitted, so `pcm_ring.write_ts` is the end of the speech."""
+        with self._tts_pending_lock:
+            return self._tts_pending
+
+    @property
+    def tts_failed(self) -> int:
+        """How many phrases have been given up on because they failed, since the worker started. A caller that sees this change while it
+        waited knows its speech did not all reach the rings."""
+        with self._tts_pending_lock:
+            return self._tts_failed
+
+    def _tts_settled(self, n: int = 1, failed: bool = False, owner=None) -> None:
+        with self._tts_pending_lock:
+            if owner is not None:
+                owner.settled += n
+                if failed:
+                    owner.failed += n
+            if failed:
+                self._tts_failed += n
+            if self._tts_pending < n:
+                # Every settle must match an earlier submit: a drift here would make /speak wait time out, so say so.
+                log.warning(f"tts_pending would go below zero ({self._tts_pending} - {n}); clamped")
+            self._tts_pending = max(0, self._tts_pending - n)
+
+    def _session_over(self) -> bool:
+        return self._session_end.is_set() or self._shutdown.is_set() or self._session_gen != self._loop_gen
+
     def start_session(self, uv_ring, af_ring, pcm_ring, out_q, now_fn,
                       playhead_fn=None, on_reanchor=None):
         with self._state_lock:
-            self.uv_ring = uv_ring
-            self.af_ring = af_ring
-            self.pcm_ring = pcm_ring
+            # The new rings, the new epoch, and the new session generation arrive together under _sched_lock: a phrase that finished
+            # wav2vec for the old session either wrote to the old rings before this (and is tagged with the old session_gen), or sees
+            # the new epoch and is dropped. It can never be written onto the new session's rings with the new session's generation tag.
+            with self._sched_lock:
+                # Increment _session_gen inside _sched_lock so that _schedule_phrase, which reads _session_gen while holding this lock,
+                # always sees a generation consistent with the rings it writes to.
+                self._session_gen += 1
+                self.uv_ring = uv_ring
+                self.af_ring = af_ring
+                self.pcm_ring = pcm_ring
+                # The clocks are swapped with the rings: `_schedule_phrase` reads the rings, the horizon and the playhead under this lock, so
+                # it never sees the new rings with the old session's clock.
+                self.now = now_fn
+                # Optional: logical video playhead. If set, TTS is scheduled near this cursor (what's actually playing), not wall-clock, so
+                # responses don't drift multi-second behind when generation can't quite hit realtime.
+                self.playhead = playhead_fn if playhead_fn is not None else now_fn
+                # The previous session's horizon is on the previous clock: until the new loop publishes its own, phrases are
+                # scheduled from the new session's playhead, not from a time far ahead of it.
+                self.gen_horizon = self.playhead()
+                # Nothing of the previous avatar is blended into the new session's first frames.
+                self._reanchor_fade_remaining = 0
+                self._fade_anchor = None
+                self._last_emitted_frame = None
+                # The block-time average starts again with the session (it sets the playback delay): reset together with what the old loop's
+                # last iteration is kept from writing (`_note_compute_time`, same lock).
+                self.block_time_ewma = 0.3
+                self._drop_inflight_tts_locked()
             self.out_q = out_q
-            self.now = now_fn
-            # Optional: logical video playhead. If set, TTS is scheduled near
-            # this cursor (what's actually playing), not wall-clock — so
-            # responses don't drift multi-second behind when generation can't
-            # quite hit realtime.
-            self.playhead = playhead_fn if playhead_fn is not None else now_fn
             # Optional: called from this thread each time a reanchor fires,
             # so the Session can forward a UI log event to the browser.
             self.on_reanchor = on_reanchor
@@ -140,22 +198,81 @@ class AvatarWorker(threading.Thread):
             # this to compute a self-tuning playback delay: delay ≈ this * 1.2.
             # Fast-rise (~2 blocks) to recover quickly from a spike; slow-decay
             # (~15 blocks) so we don't shrink the buffer before the spike passes.
-            self.block_time_ewma = 0.3
-            # Drain any stale tts items from a previous session
-            try:
-                while True: self.tts_in_q.get_nowait()
-            except queue.Empty:
-                pass
             self._session_end.clear()
             self._session_ready.set()
 
-    def submit_tts(self, phrase: str, pcm_16k: np.ndarray) -> None:
+    def _handle_tts_item(self, phrase: str, pcm_16k: np.ndarray, epoch: int, owner, encode, tag: str) -> None:
+        """Run one queued phrase through wav2vec (`encode(pcm, n_frames)` -> feature array) and schedule it. However it ends, the phrase
+        is settled exactly once: scheduled, dropped by a barge-in, or (here) failed, so `tts_pending` cannot stay stuck."""
+        try:
+            # Round UP to next whole video frame and zero-pad (keeps the trailing consonant on short phrases).
+            n_frames = max(1, (pcm_16k.size + 639) // 640)
+            n_samples_needed = n_frames * 640
+            if pcm_16k.size < n_samples_needed:
+                pcm_16k = np.concatenate([pcm_16k, np.zeros(n_samples_needed - pcm_16k.size, dtype=np.float32)])
+            else:
+                pcm_16k = pcm_16k[:n_samples_needed]
+            tt = time.perf_counter()
+            feats_np = encode(pcm_16k, n_frames)
+            ms = (time.perf_counter() - tt) * 1000
+        except Exception:
+            log.exception(f"[{tag}] phrase processing failed")
+            self._tts_settled(failed=True, owner=owner)
+            return
+        try:
+            self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, tag, owner)   # settles the phrase itself, even when it raises
+        except Exception:
+            # A failure writing the rings must not end the wav2vec thread (no later phrase would be voiced) or the session loop.
+            log.exception(f"[{tag}] scheduling the phrase failed")
+
+    def _drop_inflight_tts_locked(self) -> None:
+        """With `_sched_lock` held: a new epoch (phrases still in wav2vec are dropped when they finish, not written onto the next session's
+        rings), and phrases still queued are dropped now and settled, not left pending for a loop that may never run again."""
+        self._tts_epoch += 1
+        while True:
+            try:
+                item = self.tts_in_q.get_nowait()
+            except queue.Empty:
+                break
+            self._tts_settled(owner=item[3])
+
+    def _drop_inflight_tts(self) -> None:
+        with self._sched_lock:
+            self._drop_inflight_tts_locked()
+
+    def submit_tts(self, phrase: str, pcm_16k: np.ndarray, owner=None) -> None:
         """Called from reply_pipeline (any thread). Worker thread will run
         wav2vec on this PCM between blocks and write features+pcm to the rings."""
+        # Count it before it can be taken: the worker thread may dequeue and settle it the moment it is in the queue.
+        with self._tts_pending_lock:
+            self._tts_pending += 1
+            if owner is not None:
+                owner.submitted += 1
+        # The phrase carries the epoch it was submitted in: a barge-in or a session change after this moves the epoch on, and the
+        # phrase is then dropped when it finishes. (Sampling the epoch in the consumer, before it blocks waiting for work, would
+        # give a phrase that arrives after such a change the OLD epoch and drop it wrongly.)
+        with self._sched_lock:
+            epoch = self._tts_epoch
         try:
-            self.tts_in_q.put_nowait((phrase, pcm_16k))
+            self.tts_in_q.put_nowait((phrase, pcm_16k, epoch, owner))
         except queue.Full:
+            self._tts_settled(failed=True, owner=owner)
             log.warning("tts_in_q full, dropping phrase")
+
+    def retract(self, owner) -> None:
+        """Take back one request's speech (it was answered 'not scheduled'): mark its tag cancelled and cut the rings at where it starts, in one
+        step under the lock phrases are scheduled under. A phrase being scheduled at this moment either wrote before this (and is cut here,
+        because `start_ts` was set in the same critical section as its write) or comes after it and sees `cancelled` and is dropped."""
+        with self._sched_lock:
+            owner.cancelled = True
+            # `start_ts` is on the clock of the session the speech was scheduled in: after a session change there is nothing of it to cut, and
+            # a cut at that time would land on the new session's rings.
+            if owner.start_ts is not None and getattr(owner, "session_gen", self._session_gen) == self._session_gen:
+                if self.pcm_ring is not None:
+                    self.pcm_ring.truncate_at(owner.start_ts)
+                if self.af_ring is not None:
+                    self.af_ring.truncate_at(owner.start_ts)
+        log.info(f"avatar worker: retracted a request's speech from {owner.start_ts}")
 
     def barge_in(self, cut_ts: float) -> None:
         """Stop the avatar talking now (called on the user's start-of-speech).
@@ -170,8 +287,9 @@ class AvatarWorker(threading.Thread):
             dropped = 0
             while True:
                 try:
-                    self.tts_in_q.get_nowait()
+                    item = self.tts_in_q.get_nowait()
                     dropped += 1
+                    self._tts_settled(owner=item[3])
                 except queue.Empty:
                     break
             cut_s = max(0.0, self.pcm_ring.write_ts - cut_ts) if self.pcm_ring is not None else 0.0
@@ -186,6 +304,49 @@ class AvatarWorker(threading.Thread):
     # it (playback delay + lip-sync offset), the worker's windows are ahead of it.
     RELEASE_MARGIN_S = 10.0
 
+    def _publish_progress(self, next_block_ts: float) -> None:
+        """Publish where the next block will be generated and free what has played, unless this loop's session has been replaced. The
+        check and the writes happen under the lock `start_session` swaps the rings (and resets the horizon) under, so a loop that is
+        still finishing an iteration cannot put the old clock's horizon, or release, onto the new session."""
+        with self._sched_lock:
+            if self._session_over():
+                return
+            self.gen_horizon = next_block_ts
+            self._release_played()
+
+    def _schedule_floor(self) -> float:
+        """The earliest time speech may be scheduled at: the start of the next block to be generated, and never behind what is already playing. Right after a
+        session attaches, the horizon is still the playhead at attach time (the primer has not finished), which playback has passed by the time the
+        first phrase is ready: writing there would lose the start of the line."""
+        # `playhead()` stays at 0 until the video track has emitted a real frame, while the audio pacer already reads the session clock
+        # (`now()` less the playback delay): so the session clock is a floor too. In steady state the horizon is ahead of both.
+        now = getattr(self, "now", None)
+        return max(getattr(self, "gen_horizon", 0.0), self.playhead(), now() if now is not None else 0.0)
+
+    def _arm_reanchor_fade(self) -> bool:
+        """Arm the crossfade after a reanchor, for the session this loop belongs to: the check and the writes are one critical section with
+        `start_session`'s reset of the fade state, so an old loop cannot re-arm a fade after the new session cleared it. Returns whether it was
+        armed (the `on_reanchor` callback is then called by the caller, outside the lock)."""
+        with self._sched_lock:
+            if self._session_over():
+                return False
+            if self._last_emitted_frame is not None:
+                self._fade_anchor = self._last_emitted_frame.copy()
+            self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
+            return True
+
+    def _note_compute_time(self, compute_time: float) -> None:
+        """Fold one block's compute time into the average that sets the playback delay: not by a loop whose session has been replaced (the new
+        session reset the average, and must not inherit the old avatar's timing). Check and write are one step under `_sched_lock`, where
+        `start_session` resets it."""
+        with self._sched_lock:
+            if self._session_over():
+                return
+            if compute_time > self.block_time_ewma:
+                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
+            else:
+                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
+
     def _release_played(self) -> None:
         """Free avatar audio/features that have played (those rings grow; see Session)."""
         t = self.now() - self.RELEASE_MARGIN_S
@@ -194,23 +355,48 @@ class AvatarWorker(threading.Thread):
             self.af_ring.release_before(t)
 
     def _schedule_phrase(self, epoch: int, phrase: str, feats_np: np.ndarray,
-                         pcm_16k: np.ndarray, w2v_ms: float, tag: str) -> None:
+                         pcm_16k: np.ndarray, w2v_ms: float, tag: str, owner=None) -> None:
         """Write a wav2vec'd phrase into the rings at the start of the next block the
         worker will generate (anything between playhead and gen_horizon was drawn
         without it). Skipped if a barge-in happened since its wav2vec started."""
-        with self._sched_lock:
-            if epoch != self._tts_epoch:
-                log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
-                return
-            horizon = getattr(self, "gen_horizon", self.playhead())
-            target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
-            self.af_ring.write(feats_np, start_ts=target_ts)
-            self.pcm_ring.write(pcm_16k, start_ts=target_ts)
-        log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
-                 f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
+        scheduled = False
+        ok = False
+        try:
+            with self._sched_lock:
+                if epoch != self._tts_epoch:
+                    log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (barge-in)")
+                    ok = True   # dropped on purpose: not a failure
+                    return
+                if owner is not None and owner.cancelled:
+                    log.info(f"[{tag}] phrase={phrase[:40]!r} dropped (its request gave up waiting)")
+                    ok = True
+                    return
+                horizon = self._schedule_floor()
+                target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
+                self.af_ring.write(feats_np, start_ts=target_ts)
+                try:
+                    self.pcm_ring.write(pcm_16k, start_ts=target_ts)
+                except Exception:
+                    # Features without their audio would leave the face moving to nothing and push the next phrase's start later: take them back.
+                    self.af_ring.truncate_at(target_ts)
+                    raise
+                if owner is not None:
+                    owner.end_ts = max(owner.end_ts, self.pcm_ring.write_ts)   # where this request's speech ends
+                    owner.start_ts = target_ts if owner.start_ts is None else min(owner.start_ts, target_ts)
+                    owner.session_gen = self._session_gen   # the session whose clock `start_ts` is on
+                scheduled = ok = True
+        finally:
+            # However it ended (scheduled, dropped by a barge-in, or an error writing the rings), the phrase is settled exactly once;
+            # an error is counted as a failure, so a waiting /speak does not report it as scheduled.
+            self._tts_settled(failed=not ok, owner=owner)
+        if scheduled:
+            log.info(f"[{tag}] phrase={phrase[:40]!r} audio={pcm_16k.size/16000:.2f}s "
+                     f"w2v={w2v_ms:.0f}ms scheduled@{target_ts:.2f}")
 
     def end_session(self):
         with self._state_lock:
+            self._session_gen += 1
+            self._drop_inflight_tts()
             self._session_end.set()
             self._session_ready.clear()
             # Drain the out video queue so a blocking put() inside
@@ -264,6 +450,8 @@ class AvatarWorker(threading.Thread):
                 # end_session own both events.
                 with self._state_lock:
                     self._session_ready.clear()
+                    self._loop_gen = self._session_gen
+                    self._loop_q = loop_q = self.out_q
                 log.info("avatar worker: new session attached, running loop")
                 try:
                     self._run_loop()
@@ -274,8 +462,9 @@ class AvatarWorker(threading.Thread):
                     log.exception("avatar worker: session loop crashed")
                 finally:
                     # Sentinel for the outbound video track
-                    if self.out_q is not None:
-                        try: self.out_q.put_nowait(None)
+                    # (that session's queue: a new session may already have replaced self.out_q)
+                    if loop_q is not None:
+                        try: loop_q.put_nowait(None)
                         except queue.Full: pass
                     # Clean up GPU memory between sessions so the next one
                     # starts fresh
@@ -514,33 +703,18 @@ class AvatarWorker(threading.Thread):
             return
 
         while not self._shutdown.is_set():
-            epoch = self._tts_epoch
             try:
-                phrase, pcm_16k = self.tts_in_q.get(timeout=0.1)
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get(timeout=0.1)
             except queue.Empty:
                 continue
-            try:
-                # Round UP to next whole video frame and zero-pad (keeps the
-                # trailing consonant on short phrases).
-                n_frames = max(1, (pcm_16k.size + 639) // 640)
-                n_samples_needed = n_frames * 640
-                if pcm_16k.size < n_samples_needed:
-                    pad = np.zeros(n_samples_needed - pcm_16k.size, dtype=np.float32)
-                    pcm_16k = np.concatenate([pcm_16k, pad])
-                else:
-                    pcm_16k = pcm_16k[:n_samples_needed]
-                tt = time.perf_counter()
+            def encode(pcm, n_frames):
                 with torch.cuda.stream(stream), torch.inference_mode(), \
                      torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    audio_tensor = torch.from_numpy(pcm_16k).unsqueeze(0).to(self.device)
+                    audio_tensor = torch.from_numpy(pcm).unsqueeze(0).to(self.device)
                     feats = self.af.audio_encoder.inference(audio_tensor, seq_len=n_frames)
-                # .cpu() blocks the wav2vec thread on its own stream — not the
-                # main worker's default stream.
-                feats_np = feats[0].float().cpu().numpy()
-                ms = (time.perf_counter() - tt) * 1000
-                self._schedule_phrase(epoch, phrase, feats_np, pcm_16k, ms, "wav2vec-thread")
-            except Exception:
-                log.exception("[wav2vec-thread] phrase processing failed")
+                # .cpu() blocks the wav2vec thread on its own stream — not the main worker's default stream.
+                return feats[0].float().cpu().numpy()
+            self._handle_tts_item(phrase, pcm_16k, epoch, owner, encode, "wav2vec-thread")
 
     def _drain_tts_queue(self):
         """Legacy in-thread wav2vec drain. No longer called — the dedicated
@@ -549,7 +723,7 @@ class AvatarWorker(threading.Thread):
         af = self.af
         while True:
             try:
-                phrase, pcm_16k = self.tts_in_q.get_nowait()
+                phrase, pcm_16k, epoch, owner = self.tts_in_q.get_nowait()
             except queue.Empty:
                 return
             # Round UP to next whole video frame and zero-pad, instead of
@@ -580,7 +754,7 @@ class AvatarWorker(threading.Thread):
             # written, so it has no mouth motion; writing there would play
             # audio against silent-mouth frames. gen_horizon guarantees the
             # avatar block that gets drawn for this audio actually sees it.
-            horizon = getattr(self, "gen_horizon", self.playhead())
+            horizon = self._schedule_floor()
             target_ts = max(self.af_ring.write_ts, self.pcm_ring.write_ts, horizon)
             self.af_ring.write(feats_np, start_ts=target_ts)
             self.pcm_ring.write(pcm_16k, start_ts=target_ts)
@@ -602,32 +776,41 @@ class AvatarWorker(threading.Thread):
 
         If a reanchor crossfade is in progress, blend each frame with the
         captured pre-reanchor last frame on a linear alpha ramp (1 → 0)."""
+        if self._session_over():
+            return   # the session this block was made for is over: never put it on the next one's queue
         vid = pixels.squeeze(0).detach().clamp(-1, 1).cpu()
         vid = ((vid - vid.min()) / (vid.max() - vid.min() + 1e-8) * 255.0)
         vid = vid.permute(0, 2, 3, 1).contiguous().to(torch.uint8).numpy()   # [k, H, W, 3]
         dt = 1.0 / 25
+        # The queue of the session this loop runs for, fixed when the loop started: a new session replaces self.out_q, and the rest
+        # of this block must not land on it.
+        q = self._loop_q if self._loop_q is not None else self.out_q
         for i, frame in enumerate(vid):
-            if (self._reanchor_fade_remaining > 0
-                    and self._fade_anchor is not None
-                    and self._fade_anchor.shape == frame.shape):
-                alpha = self._reanchor_fade_remaining / self.REANCHOR_FADE_FRAMES
-                frame = (alpha * self._fade_anchor.astype(np.float32)
-                         + (1.0 - alpha) * frame.astype(np.float32)
-                         ).clip(0, 255).astype(np.uint8)
-                self._reanchor_fade_remaining -= 1
-                if self._reanchor_fade_remaining == 0:
-                    self._fade_anchor = None   # release
-            self._last_emitted_frame = frame
+            # Checking the session and touching the fade state are one critical section with `start_session`'s reset of it.
+            with self._sched_lock:
+                if self._session_over():
+                    return
+                if (self._reanchor_fade_remaining > 0
+                        and self._fade_anchor is not None
+                        and self._fade_anchor.shape == frame.shape):
+                    alpha = self._reanchor_fade_remaining / self.REANCHOR_FADE_FRAMES
+                    frame = (alpha * self._fade_anchor.astype(np.float32)
+                             + (1.0 - alpha) * frame.astype(np.float32)
+                             ).clip(0, 255).astype(np.uint8)
+                    self._reanchor_fade_remaining -= 1
+                    if self._reanchor_fade_remaining == 0:
+                        self._fade_anchor = None   # release
+                self._last_emitted_frame = frame
             # Blocking put, but give up once the session ends: end_session()
             # drains the queue only once, and with nobody consuming a plain
             # put() of the rest of the block would hang the worker forever
             # (it never returned to idle for the next session).
             while True:
                 try:
-                    self.out_q.put((block_start_ts + i * dt, frame), timeout=0.1)
+                    q.put((block_start_ts + i * dt, frame), timeout=0.1)
                     break
                 except queue.Full:
-                    if self._session_end.is_set() or self._shutdown.is_set():
+                    if self._session_over():
                         return
 
     # ----- main loop -----
@@ -716,6 +899,7 @@ class AvatarWorker(threading.Thread):
         gen_t = num_frames_for_clip   # frame counter (logical, not clamped yet)
         next_block_ts = max(prime_start + num_frames_for_clip / 25.0, self.now())
         start_pos = gen_t - 2
+        self._publish_progress(next_block_ts)   # phrases scheduled before the first block ends target this session's timeline
         # Periodic KV reanchor: without it, the model keeps feeding its own
         # output back in and quality drifts after ~60 s. Every N steady
         # blocks we zero the KV cache and run a fresh primer (silently, no
@@ -730,7 +914,7 @@ class AvatarWorker(threading.Thread):
         pending_pix: torch.Tensor | None = None
         pending_ts: float = 0.0
 
-        while not (self._session_end.is_set() or self._shutdown.is_set()):
+        while not self._session_over():
             t_loop0 = time.perf_counter()
 
             # Flush any pipelined decode from last iter before doing new work
@@ -808,15 +992,18 @@ class AvatarWorker(threading.Thread):
                     # held constant through all REANCHOR_FADE_FRAMES frames
                     # of the blend so the crossfade is a clean 1→0 mix
                     # rather than a recursive one that produces ghosting.
-                    if self._last_emitted_frame is not None:
-                        self._fade_anchor = self._last_emitted_frame.copy()
-                    self._reanchor_fade_remaining = self.REANCHOR_FADE_FRAMES
-                    log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
-                             f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
-                    if self.on_reanchor is not None:
-                        try: self.on_reanchor()
-                        except Exception:
-                            log.exception("on_reanchor callback failed")
+                    # Only for the session this loop belongs to: when a new session has replaced it, this iteration is the last of the
+                    # old one, and a fade armed now would blend the old avatar into the new session's first frames.
+                    # The check and the writes are one critical section with `start_session` (which clears the fade state under the same lock),
+                    # so an old loop can never re-arm a fade after the new session has cleared it. The callback runs outside the lock.
+                    armed = self._arm_reanchor_fade()
+                    if armed:
+                        log.info(f"avatar worker: reanchored @ gen_t={gen_t} "
+                                 f"(skipped emit, fade armed {self.REANCHOR_FADE_FRAMES} frames)")
+                        if self.on_reanchor is not None:
+                            try: self.on_reanchor()
+                            except Exception:
+                                log.exception("on_reanchor callback failed")
                     blocks_since_reanchor = 0
                 else:
                     # Normal steady block: 12 frames audio context + current.
@@ -872,20 +1059,17 @@ class AvatarWorker(threading.Thread):
             # Publish the logical ts of the NEXT block to be generated so
             # TTS scheduling targets a block whose avatar frames haven't been
             # produced yet.
-            self.gen_horizon = next_block_ts
-            self._release_played()
+            self._publish_progress(next_block_ts)
             # Measure compute time BEFORE pacing sleep for the EWMA — the
             # delay knob wants to know how long the model actually takes,
             # not how long we spent idle keeping pace.
             compute_time = time.perf_counter() - t_loop0
-            if compute_time > self.block_time_ewma:
-                self.block_time_ewma = 0.5 * self.block_time_ewma + 0.5 * compute_time
-            else:
-                self.block_time_ewma = 0.92 * self.block_time_ewma + 0.08 * compute_time
+            self._note_compute_time(compute_time)
             # If we got ahead of wall-clock, sleep so the queue doesn't buffer
             # "future" frames (would make audio playback trail further behind).
             lead = next_block_ts - self.now()
-            if lead > 0.0:
+            # Not for a session that has been replaced: its pacing is against the old clock, and the new loop is waiting to start.
+            if lead > 0.0 and not self._session_over():
                 time.sleep(min(lead, 0.4))
             # Wav2vec now runs on a dedicated thread + side CUDA stream, so
             # no draining is needed here. See _wav2vec_loop.

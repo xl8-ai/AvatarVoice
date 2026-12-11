@@ -153,3 +153,12 @@ if __name__ == "__main__":
         for text in ["Nice to meet you.", "The quick brown fox jumps over the lazy dog."]:
             async for _ in tts.stream(text): pass
     asyncio.run(main())
+
+
+def make_tts():
+    """The avatar's voice: Google Cloud TTS when AF_TTS_BACKEND=google, otherwise the bundled Phonon model."""
+    import os
+    if os.environ.get("AF_TTS_BACKEND", "").lower() == "google":
+        from voicechat.tts_google import GoogleTTS
+        return GoogleTTS()
+    return PhononTTS()
