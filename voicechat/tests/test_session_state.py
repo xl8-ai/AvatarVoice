@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from voicechat.session_state import ActiveSession, barge_in_worker, hand_over, release_session, retire_previous_session
+from voicechat.session_state import ActiveSession, SessionBoundWorker, barge_in_worker, hand_over, release_session, retire_previous_session
 
 
 def test_only_the_active_session_ends_the_worker_and_resets_the_history():
@@ -259,3 +259,61 @@ def test_a_session_that_was_built_but_could_not_be_attached_is_discarded():
             await hand_over(active, MagicMock(), Worker(), read_request, build_session, discard)
         assert discarded == ["new"]
     asyncio.run(go())
+
+
+def test_a_failed_or_cancelled_offer_gives_the_live_visitor_back_the_worker():
+    for how in ("start fails", "cancelled"):
+        async def go():
+            active, llm = ActiveSession(), MagicMock()
+            live = _old_session_with_a_reply()
+            active.attach(live)
+            discarded = []
+
+            class Worker:
+                def start_session(self, **kw):
+                    if how == "start fails":
+                        raise RuntimeError("worker refused")
+
+            async def read_request():
+                return None
+
+            async def build_session(request):
+                return "new", {}
+
+            async def discard(sess):
+                discarded.append(sess)
+
+            if how == "cancelled":
+                # the offer is cancelled while it waits for the old reply to unwind
+                async def runner():
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        await asyncio.sleep(0.2)
+                        raise
+                live.reply_task = asyncio.get_running_loop().create_task(runner())
+                await asyncio.sleep(0)
+                offer = asyncio.ensure_future(hand_over(active, llm, Worker(), read_request, build_session, discard))
+                await asyncio.sleep(0.05)
+                offer.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await offer
+            else:
+                with pytest.raises(RuntimeError):
+                    await hand_over(active, llm, Worker(), read_request, build_session, discard)
+            assert active.get() is live, "the visitor who was live is attached again"
+            assert discarded == ["new"]
+        asyncio.run(go())
+
+
+def test_a_reply_of_a_replaced_session_cannot_hand_speech_to_the_worker():
+    worker, active = MagicMock(), ActiveSession()
+    old, new = object(), object()
+    active.attach(old)
+    bound = SessionBoundWorker(worker, active, old)
+    bound.submit_tts("hello", "pcm", "tag")
+    worker.submit_tts.assert_called_once_with("hello", "pcm", "tag")
+    active.attach(new)                                  # a new /offer took the worker; the old reply is still running
+    bound.submit_tts("late line", "pcm", "tag")
+    assert worker.submit_tts.call_count == 1, "the late line was dropped, not written onto the new session's rings"
+    assert bound.something_else is worker.something_else, "everything else passes through"

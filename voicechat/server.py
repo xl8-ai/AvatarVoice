@@ -59,7 +59,7 @@ from voicechat.llm import VLLMClient
 from voicechat.tts import PhononTTS, make_tts, resample_24k_to_48k
 from voicechat.reply_pipeline import reply_pipeline
 from voicechat.speak_api import SpeakApi
-from voicechat.session_state import hand_over, ActiveSession, barge_in_worker, release_session
+from voicechat.session_state import SessionBoundWorker, hand_over, ActiveSession, barge_in_worker, release_session
 from voicechat.prewarm import start_prewarm, stop_prewarm
 from voicechat.ice import add_public_candidates
 from voicechat.tts_google import GoogleTTS, read_phrases, voice_after_avatar_switch
@@ -699,7 +699,7 @@ def make_vad(session: Session) -> VADWorker:
             feat_ring=session.avatar_audio_feat_ring,
             pcm_ring=session.avatar_audio_pcm_ring,
             now_fn=session.now,
-            worker=AVATAR_WORKER,
+            worker=SessionBoundWorker(AVATAR_WORKER, ACTIVE, session),
             on_phrase=lambda phrase: session.chat("avatar", phrase),
         )))
 
@@ -737,7 +737,7 @@ def _start_say(sess, text: str, tag) -> "asyncio.Task":
         feat_ring=sess.avatar_audio_feat_ring,
         pcm_ring=sess.avatar_audio_pcm_ring,
         now_fn=sess.now,
-        worker=AVATAR_WORKER,
+        worker=SessionBoundWorker(AVATAR_WORKER, ACTIVE, sess),
         on_phrase=lambda phrase: sess.chat("avatar", phrase),
         owner=tag,   # counts what this /speak handed to the worker (see PhraseTag)
     ))

@@ -90,14 +90,36 @@ async def hand_over(active: ActiveSession, llm, worker, read_request, build_sess
         built = await built
     sess, start_kwargs = built
     async with active.hand_over_lock():
+        previous = active.get()
         try:
             await retire_previous_session(active, llm)
             worker.start_session(**start_kwargs)
             active.attach(sess)
         except BaseException:
+            # The visitor who was live was detached by the retire: if this offer fails or is cancelled before the new session is attached,
+            # they get the worker back (it never left their rings), so they can still be heard, interrupted and shut down.
+            if previous is not None and active.get() is None:
+                active.attach(previous)
             if discard is not None:
                 gone = discard(sess)
                 if asyncio.iscoroutine(gone):
                     await gone
             raise
     return sess
+
+
+class SessionBoundWorker:
+    """The avatar worker as one session's reply sees it: speech is handed over only while that session is the one the worker is attached to.
+    A reply of a session that has been replaced (it ignored its cancel, or the offer stopped waiting for it) would otherwise submit its lines
+    through the process-wide worker onto the new session's rings. Everything else of the worker is passed through."""
+
+    def __init__(self, worker, active: ActiveSession, sess) -> None:
+        self._worker, self._active, self._sess = worker, active, sess
+
+    def submit_tts(self, phrase, pcm_16k, owner=None):
+        if self._active.get() is not self._sess:
+            return          # not this session's worker any more: the line is dropped, and counted as submitted by no one
+        return self._worker.submit_tts(phrase, pcm_16k, owner)
+
+    def __getattr__(self, name):
+        return getattr(self._worker, name)
