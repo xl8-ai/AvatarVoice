@@ -89,22 +89,28 @@ async def hand_over(active: ActiveSession, llm, worker, read_request, build_sess
     if asyncio.iscoroutine(built):
         built = await built
     sess, start_kwargs = built
-    async with active.hand_over_lock():
-        previous = active.get()
-        try:
-            await retire_previous_session(active, llm)
-            worker.start_session(**start_kwargs)
-            active.attach(sess)
-        except BaseException:
-            # The visitor who was live was detached by the retire: if this offer fails or is cancelled before the new session is attached,
-            # they get the worker back (it never left their rings), so they can still be heard, interrupted and shut down.
-            if previous is not None and active.get() is None:
-                active.attach(previous)
-            if discard is not None:
-                gone = discard(sess)
-                if asyncio.iscoroutine(gone):
-                    await gone
-            raise
+    previous = None
+    try:
+        # Everything from waiting for the lock on is inside the try: an offer cancelled while it waits (the client went away) must still
+        # discard the session it built, or that session would stay registered.
+        async with active.hand_over_lock():
+            previous = active.get()
+            try:
+                await retire_previous_session(active, llm)
+                worker.start_session(**start_kwargs)
+                active.attach(sess)
+            except BaseException:
+                # The visitor who was live was detached by the retire: if this offer fails or is cancelled before the new session is
+                # attached, they get the worker back (it never left their rings), so they can still be heard, interrupted and shut down.
+                if previous is not None and active.get() is None:
+                    active.attach(previous)
+                raise
+    except BaseException:
+        if discard is not None:
+            gone = discard(sess)
+            if asyncio.iscoroutine(gone):
+                await gone
+        raise
     return sess
 
 

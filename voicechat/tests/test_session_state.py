@@ -186,23 +186,19 @@ def test_two_offers_at_once_take_the_worker_one_at_a_time_and_the_second_retires
     async def go():
         active, events = ActiveSession(), []
         old = _old_session_with_a_reply()
-        release = asyncio.Event()
+        running, unwinding, let_go = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-        async def slow():
+        async def reply():
+            running.set()
             try:
-                await release.wait()
+                await asyncio.sleep(10)
             except asyncio.CancelledError:
-                await asyncio.sleep(0.05)                   # takes a moment to unwind: the window the race needs
+                unwinding.set()                             # the old reply has been told to stop and is taking its time
+                await let_go.wait()
                 raise
 
-        started = asyncio.Event()
-
-        async def runner():
-            started.set()
-            await slow()
-
-        old.reply_task = asyncio.get_running_loop().create_task(runner())
-        await started.wait()
+        old.reply_task = asyncio.get_running_loop().create_task(reply())
+        await running.wait()
         active.attach(old)
 
         class Llm:
@@ -228,11 +224,42 @@ def test_two_offers_at_once_take_the_worker_one_at_a_time_and_the_second_retires
             return None
 
         a = asyncio.ensure_future(hand_over(active, Llm(), Worker(), read_request, build("A")))
-        await asyncio.sleep(0.01)                           # A is now waiting for the old reply to unwind
+        await unwinding.wait()                              # A has detached the old session and is waiting for its reply to unwind
         b = asyncio.ensure_future(hand_over(active, Llm(), Worker(), read_request, build("B")))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)                              # B has had every chance to run: it can only be waiting for A's lock
+        assert events == [], "neither has touched the worker yet"
+        let_go.set()
         await asyncio.gather(a, b)
         assert active.get().name == "B", "the later offer holds the worker in the end"
         assert events == ["reset", "start A", "reset", "start B"], events      # A completed (reset, start, attach) before B began to retire A
+    asyncio.run(go())
+
+
+def test_an_offer_cancelled_while_it_waits_for_another_still_discards_the_session_it_built():
+    async def go():
+        active, discarded = ActiveSession(), []
+        worker, llm = MagicMock(), MagicMock()
+
+        async def read_request():
+            return None
+
+        def build_session(request):
+            return "new", {}
+
+        async def discard(sess):
+            discarded.append(sess)
+
+        async with active.hand_over_lock():                 # another offer holds the worker
+            offer = asyncio.ensure_future(hand_over(active, llm, worker, read_request, build_session, discard))
+            for _ in range(5):
+                await asyncio.sleep(0)                      # it is now waiting for the lock
+            offer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await offer
+        assert discarded == ["new"], "built, never attached: not left registered"
+        worker.start_session.assert_not_called()
+        llm.reset.assert_not_called()
     asyncio.run(go())
 
 

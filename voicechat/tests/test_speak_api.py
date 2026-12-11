@@ -1,6 +1,8 @@
 """The /speak, /stop and /sessions endpoints, with fakes for the sessions and the avatar worker (no models, no GPU)."""
 import asyncio
 
+import pytest
+
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -579,6 +581,29 @@ def test_a_reply_pipeline_that_raises_retracts_what_it_had_already_queued_or_wri
         return r.status
     assert with_client(rig, body) == 500
     assert rig.worker.cuts == [9.0] and all(t.cancelled for t in rig.tags)
+
+
+def test_a_waited_speak_whose_client_goes_away_takes_its_speech_back_so_a_retry_does_not_say_it_twice():
+    async def go():
+        rig = Rig(reply_s=5.0)
+        rig.start_ts = 4.0
+        sess = rig.sessions["s1"]
+
+        class Req:
+            headers = AUTH
+            async def json(self):
+                return {"text": "hello", "wait": True}
+
+        handler = asyncio.ensure_future(rig.api.speak(Req()))
+        await asyncio.sleep(0.05)                    # the reply is running and the request is waiting for it
+        handler.cancel()                             # the client disconnected: aiohttp cancels the handler
+        with pytest.raises(asyncio.CancelledError):
+            await handler
+        await asyncio.sleep(0.05)
+        assert rig.tags and all(t.cancelled for t in rig.tags), "the request was retracted"
+        assert rig.worker.cuts == [4.0]
+        assert rig.running == 0, "the reply it started is not left running"
+    asyncio.run(go())
 
 
 def test_a_line_whose_request_was_retracted_is_never_recorded_as_said():
